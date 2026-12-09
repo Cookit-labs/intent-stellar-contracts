@@ -10,6 +10,14 @@ which targets Arc. Same security model, different platform.
 **Status:** escrow, settlement, and the agent registry are implemented, tested,
 and deployed to Stellar testnet.
 
+**Next: the passkey smart wallet.** This repo is where Intent's Soroban smart
+wallet will live: the account behind the mobile neobank, opened with Face ID or
+a fingerprint instead of a seed phrase, so paying a bill or sending naira needs
+no crypto setup. It is the first contract the live product needs. Today the
+app in [Cookit-labs/Intent](https://github.com/Cookit-labs/Intent) builds its
+transactions against existing Stellar protocols and does not call the escrow
+contracts below.
+
 ## Why this exists
 
 Every product document states that agents never custody user funds. These
