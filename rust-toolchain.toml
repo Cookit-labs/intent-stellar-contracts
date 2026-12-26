@@ -1,3 +1,5 @@
 [toolchain]
-channel = "stable"
+# Exact, so the wasm hashes in deployments/ can be reproduced from source.
+channel = "1.94.0"
+components = ["rustfmt", "clippy"]
 targets = ["wasm32v1-none"]
