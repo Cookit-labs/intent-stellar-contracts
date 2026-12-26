@@ -4,3 +4,5 @@ target/
 *.wasm
 .stellar/
 .soroban/
+node_modules/
+scripts/passkey/.recovery-state.json

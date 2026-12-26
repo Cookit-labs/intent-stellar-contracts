@@ -1,0 +1,14 @@
+{
+  "name": "intent-passkey-testnet",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "node deploy.mjs",
+    "check": "node check.mjs",
+    "finish-recovery": "node finish-recovery.mjs"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.5.0",
+    "playwright": "1.63.0"
+  }
+}
