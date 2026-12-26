@@ -1,11 +1,12 @@
 {
   "network": "testnet",
-  "deployedAt": "2026-12-26T16:51:08.731Z",
+  "commit": "a50d2cf43ee38c4057c0c433d012898a84457aee",
+  "deployedAt": "2026-12-26T17:04:22.688Z",
   "verifier": {
-    "id": "CBK2E7GZODUNDOMWZHZWI6DEFTDT3VHJ4BDIULGYWKYBABFFXOT2F4Z5",
+    "id": "CDHQ3QCOREMQPMEA6ILB2OHORDTJDATB2VCBND4BRY3DXJVTCX6KQ2T5",
     "wasmHash": "1f48de8be58527929a330168fbf8e73851e89d4bb67fa92612d229636e347665"
   },
   "account": {
-    "wasmHash": "30e9d7bf94c9e0427b992878983b5843871df9a0a1da92aa82086bdfc8931286"
+    "wasmHash": "1d82558c4f832254e9ba58112aee26f36f9156af6144540bcad090dffbbf22c3"
   }
 }
