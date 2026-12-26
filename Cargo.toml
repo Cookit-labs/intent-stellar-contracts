@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/Cookit-labs/intent-stellar-contracts"
 
 [workspace.dependencies]
-soroban-sdk = "23"
+soroban-sdk = "28.0.0"
 
 [profile.release]
 # Soroban charges for bytecode size, so optimise hard and strip everything the
