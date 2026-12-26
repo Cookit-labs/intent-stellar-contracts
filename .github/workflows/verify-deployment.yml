@@ -1,0 +1,60 @@
+name: Verify deployment
+
+# Rebuilds the commit named in the deployment file and compares the hashes, so
+# the file can't claim code that isn't what this source builds.
+on:
+  pull_request:
+    paths: [deployments/testnet-account.json]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Hashes match the source
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the deployment file
+        uses: actions/checkout@v4
+
+      - name: Read it
+        id: record
+        run: |
+          set -euo pipefail
+          file=deployments/testnet-account.json
+          commit="$(jq -er .commit "$file")"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "commit=$commit"
+            echo "account=$(jq -er .account.wasmHash "$file")"
+            echo "verifier=$(jq -er .verifier.wasmHash "$file")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the source it names
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.record.outputs.commit }}
+
+      - name: Install Stellar CLI
+        env:
+          STELLAR_CLI_VERSION: 27.1.0
+        run: |
+          set -euo pipefail
+          asset="stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/${asset}"
+          curl -sSfL "$url" | sudo tar xz -C /usr/local/bin stellar
+
+      - name: Build
+        run: stellar contract build
+
+      - name: Compare
+        env:
+          ACCOUNT: ${{ steps.record.outputs.account }}
+          VERIFIER: ${{ steps.record.outputs.verifier }}
+        run: |
+          cd target/wasm32v1-none/release
+          sha256sum --check <<EOF
+          $ACCOUNT  intent_account.wasm
+          $VERIFIER  intent_webauthn_verifier.wasm
+          EOF

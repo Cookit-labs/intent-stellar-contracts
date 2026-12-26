@@ -67,10 +67,15 @@ and code upgrades. A deployed account can't change its code.
 ### On testnet
 
 [`deployments/testnet-account.json`](deployments/testnet-account.json) has the
-verifier's id and both wasm hashes. To compare them with this source, run
-`stellar contract build` with Stellar CLI 27.1.0 and hash the files in
-`target/wasm32v1-none/release/`. The Rust version is pinned in
-`rust-toolchain.toml`.
+verifier's id, both wasm hashes and the commit they were built from. The hashes
+are for a **Linux x86-64** build: Rust's output depends on the machine it is
+compiled on, and the same source gives the account a different hash on Windows.
+To reproduce them, check out that commit on Linux and run
+`stellar contract build` with Stellar CLI 27.1.0. The Rust version is pinned in
+`rust-toolchain.toml`. CI does this whenever the file changes.
+
+To redeploy, download the `wasm` artifact from a CI run and pass its folder and
+commit: `npm run deploy -- <folder> <commit>`.
 
 The live check creates passkeys with Chrome's virtual authenticator, sends USDC
 and starts a recovery. It needs Google Chrome:
@@ -93,7 +98,15 @@ npm run finish-recovery   # 48 hours later
 | Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, add a passkey or finish a recovery early. Nothing happens without a passkey |
 | Nothing but the account's address | Finish a recovery whose 48 hours have passed, which only installs the passkey already chosen | Anything else |
 
-Two things the contract does not check, following OpenZeppelin: the website or
+**After a recovery, review the recovery passkeys.** They all survive it, so one
+added by a thief could start another recovery.
+
+**Check a public key before registering it.** The contract checks its length and
+prefix, not that the point is on the P-256 curve. A malformed recovery passkey
+never works, and a malformed new main passkey locks spending until another
+recovery. Clients must validate the key first.
+
+Two more things the contract does not check, following OpenZeppelin: the website or
 app that asked for the signature (origin and RP ID), and the passkey's signature
 counter. The phone enforces the first. Soroban's nonces prevent replay without
 the second.

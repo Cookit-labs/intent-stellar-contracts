@@ -1,12 +1,19 @@
 // Uploads the account code and deploys the shared passkey verifier on testnet.
-// Run `stellar contract build` first.
+//
+//   npm run deploy -- <folder with the wasm files> <commit they were built from>
+//
+// Use the `wasm` artifact from CI: only a Linux build matches the README's steps.
 import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Address, Operation } from '@stellar/stellar-sdk'
 import { DEPLOYMENT, sha256, sponsor, submit } from './chain.mjs'
 
-const wasm = (name) =>
-  readFileSync(new URL(`../../target/wasm32v1-none/release/${name}.wasm`, import.meta.url))
+const [folder, commit] = process.argv.slice(2)
+if (!folder || !/^[0-9a-f]{40}$/.test(commit ?? '')) {
+  throw new Error('usage: npm run deploy -- <folder> <full commit hash>')
+}
+const wasm = (name) => readFileSync(join(folder, `${name}.wasm`))
 
 const payer = await sponsor()
 const account = wasm('intent_account')
@@ -25,6 +32,7 @@ const { value } = await submit(
 
 const record = {
   network: 'testnet',
+  commit,
   deployedAt: new Date().toISOString(),
   verifier: { id: Address.fromScVal(value).toString(), wasmHash: sha256(verifier).toString('hex') },
   account: { wasmHash: sha256(account).toString('hex') },
