@@ -1,5 +1,8 @@
 extern crate std;
 
+mod limits;
+mod sessions;
+
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
@@ -8,7 +11,7 @@ use soroban_sdk::{
     xdr::{
         Hash as XdrHash, HashIdPreimage, HashIdPreimageSorobanAuthorization, InvokeContractArgs,
         Limits, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
-        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, ToXdr, VecM,
+        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, ToXdr,
         WriteXdr,
     },
     Address, Bytes, BytesN, Env, IntoVal, Map, TryFromVal, Val, Vec,
@@ -20,11 +23,15 @@ use stellar_accounts::{
 };
 
 use crate::{
-    AccountError, IntentAccount, IntentAccountClient, Role, MAX_RECOVERY_SIGNERS, RECOVERY_DELAY,
+    AccountError, AssetLimit, IntentAccount, IntentAccountClient, Role, MAX_RECOVERY_SIGNERS,
+    RECOVERY_DELAY,
 };
+use intent_session_verifier::SessionVerifier;
 use intent_webauthn_verifier::WebauthnVerifier;
 
 const START: u64 = 1_800_000_000;
+const DAILY: i128 = 500;
+const DAY: u64 = 24 * 60 * 60;
 const FLAGS_PRESENT_AND_VERIFIED: u8 = 0x05;
 
 struct Passkey(SigningKey);
@@ -80,9 +87,18 @@ struct Setup {
     e: Env,
     account: Address,
     verifier: Address,
+    session_verifier: Address,
     main: Passkey,
     token: Address,
     nonce: Cell<i64>,
+}
+
+fn daily_limit(asset: &Address) -> AssetLimit {
+    AssetLimit {
+        asset: asset.clone(),
+        daily: DAILY,
+        per_payment: DAILY,
+    }
 }
 
 impl Setup {
@@ -91,10 +107,19 @@ impl Setup {
         e.ledger().set_timestamp(START);
         let main = Passkey::new(1);
         let verifier = e.register(WebauthnVerifier, ());
-        let account = e.register(IntentAccount, (verifier.clone(), main.public(&e)));
+        let session_verifier = e.register(SessionVerifier, ());
         let token = e
             .register_stellar_asset_contract_v2(Address::generate(&e))
             .address();
+        let account = e.register(
+            IntentAccount,
+            (
+                verifier.clone(),
+                session_verifier.clone(),
+                main.public(&e),
+                vec![&e, daily_limit(&token)],
+            ),
+        );
         e.mock_all_auths();
         StellarAssetClient::new(&e, &token).mint(&account, &1_000);
         e.set_auths(&[]);
@@ -102,6 +127,7 @@ impl Setup {
             e,
             account,
             verifier,
+            session_verifier,
             main,
             token,
             nonce: Cell::new(1),
@@ -126,30 +152,38 @@ impl Setup {
             .unwrap_or(0)
     }
 
-    fn entry(
+    fn invocation(
         &self,
-        by: &Passkey,
-        rule_id: u32,
         contract: &Address,
         function: &str,
-        args: Vec<Val>,
-        tamper: Tamper,
-    ) -> SorobanAuthorizationEntry {
-        let e = &self.e;
-        let nonce = self.nonce.replace(self.nonce.get() + 1);
-        let expiration = e.ledger().sequence() + 100;
+        args: &Vec<Val>,
+        inside: std::vec::Vec<SorobanAuthorizedInvocation>,
+    ) -> SorobanAuthorizedInvocation {
         let args: std::vec::Vec<ScVal> = args
             .iter()
-            .map(|v| ScVal::try_from_val(e, &v).unwrap())
+            .map(|v| ScVal::try_from_val(&self.e, &v).unwrap())
             .collect();
-        let root_invocation = SorobanAuthorizedInvocation {
+        SorobanAuthorizedInvocation {
             function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
                 contract_address: contract.into(),
                 function_name: function.try_into().unwrap(),
                 args: args.try_into().unwrap(),
             }),
-            sub_invocations: VecM::default(),
-        };
+            sub_invocations: inside.try_into().unwrap(),
+        }
+    }
+
+    /// Authorizes `root_invocation` for the account. `prove` turns the digest
+    /// to be signed into a signer and its signature.
+    fn authorize(
+        &self,
+        root_invocation: SorobanAuthorizedInvocation,
+        rule_ids: &[u32],
+        prove: impl FnOnce([u8; 32]) -> (Signer, Bytes),
+    ) -> SorobanAuthorizationEntry {
+        let e = &self.e;
+        let nonce = self.nonce.replace(self.nonce.get() + 1);
+        let expiration = e.ledger().sequence() + 100;
         let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
             network_id: XdrHash(e.ledger().network_id().to_array()),
             nonce,
@@ -162,32 +196,16 @@ impl Setup {
             .crypto()
             .sha256(&Bytes::from_slice(e, &preimage))
             .to_bytes();
-
-        let context_rule_ids = vec![e, rule_id];
-        let mut challenge = AuthDigestPreimage {
+        let context_rule_ids = Vec::from_slice(e, rule_ids);
+        let digest = AuthDigestPreimage {
             account: self.account.clone(),
             signature_payload: payload,
             context_rule_ids: context_rule_ids.clone(),
         }
         .digest(e)
         .to_array();
-        if tamper == Tamper::Challenge {
-            challenge[0] ^= 1;
-        }
-        let flags = match tamper {
-            Tamper::NoFaceOrFingerprint => 0x01,
-            _ => FLAGS_PRESENT_AND_VERIFIED,
-        };
-        let mut sig = by.assertion(e, &challenge, flags);
-        if tamper == Tamper::ClientData {
-            let json = String::from_utf8(sig.client_data.iter().collect()).unwrap();
-            let json = json.replace("runintent.xyz", "runlntent.xyz");
-            sig.client_data = Bytes::from_slice(e, json.as_bytes());
-        }
-
-        let signer = Signer::External(self.verifier.clone(), by.public(e).into());
         let signature: Val = AuthPayload {
-            signers: Map::from_array(e, [(signer, sig.to_xdr(e))]),
+            signers: Map::from_array(e, [prove(digest)]),
             context_rule_ids,
         }
         .into_val(e);
@@ -200,6 +218,42 @@ impl Setup {
             }),
             root_invocation,
         }
+    }
+
+    fn entry(
+        &self,
+        by: &Passkey,
+        rule_id: u32,
+        contract: &Address,
+        function: &str,
+        args: Vec<Val>,
+        tamper: Tamper,
+    ) -> SorobanAuthorizationEntry {
+        let e = &self.e;
+        let root = self.invocation(contract, function, &args, std::vec![]);
+        self.authorize(root, &[rule_id], |mut challenge| {
+            if tamper == Tamper::Challenge {
+                challenge[0] ^= 1;
+            }
+            let flags = match tamper {
+                Tamper::NoFaceOrFingerprint => 0x01,
+                _ => FLAGS_PRESENT_AND_VERIFIED,
+            };
+            let mut sig = by.assertion(e, &challenge, flags);
+            if tamper == Tamper::ClientData {
+                let json = String::from_utf8(sig.client_data.iter().collect()).unwrap();
+                let json = json.replace("runintent.xyz", "runlntent.xyz");
+                sig.client_data = Bytes::from_slice(e, json.as_bytes());
+            }
+            let signer = Signer::External(self.verifier.clone(), by.public(e).into());
+            (signer, sig.to_xdr(e))
+        })
+    }
+
+    fn prove(&self, by: &Passkey, digest: [u8; 32]) -> (Signer, Bytes) {
+        let sig = by.assertion(&self.e, &digest, FLAGS_PRESENT_AND_VERIFIED);
+        let signer = Signer::External(self.verifier.clone(), by.public(&self.e).into());
+        (signer, sig.to_xdr(&self.e))
     }
 
     fn sign(&self, by: &Passkey, function: &str, args: Vec<Val>) {
@@ -338,8 +392,15 @@ fn a_signature_for_one_amount_cannot_send_another() {
 #[test]
 fn a_signature_for_one_account_cannot_spend_from_another_with_the_same_passkey() {
     let s = Setup::new();
-    let other =
-        s.e.register(IntentAccount, (s.verifier.clone(), s.main.public(&s.e)));
+    let other = s.e.register(
+        IntentAccount,
+        (
+            s.verifier.clone(),
+            s.session_verifier.clone(),
+            s.main.public(&s.e),
+            vec![&s.e, daily_limit(&s.token)],
+        ),
+    );
     s.e.mock_all_auths();
     StellarAssetClient::new(&s.e, &s.token).mint(&other, &1_000);
 

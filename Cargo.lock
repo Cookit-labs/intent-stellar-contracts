@@ -910,6 +910,8 @@ checksum = "8e04e2fd2b8188ea827b32ef11de88377086d690286ab35747ef7f9bf3ccb590"
 name = "intent-account"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "intent-session-verifier",
  "intent-webauthn-verifier",
  "p256",
  "soroban-sdk",
@@ -928,6 +930,7 @@ name = "intent-factory"
 version = "0.1.0"
 dependencies = [
  "intent-account",
+ "intent-session-verifier",
  "intent-webauthn-verifier",
  "soroban-sdk",
 ]
@@ -937,6 +940,14 @@ name = "intent-registry"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
+]
+
+[[package]]
+name = "intent-session-verifier"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+ "stellar-accounts",
 ]
 
 [[package]]

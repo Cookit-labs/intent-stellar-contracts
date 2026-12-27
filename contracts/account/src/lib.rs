@@ -2,8 +2,10 @@
 //! The smart account behind every Intent user on Stellar.
 //!
 //! One main passkey controls the account. Up to three recovery passkeys can
-//! replace a lost main passkey after a delay, and can do nothing else. Intent
-//! holds no key to it.
+//! replace a lost main passkey after a delay, and can do nothing else. An agent
+//! may be given a session key with narrow, expiring terms. Everything that
+//! leaves counts against a daily limit per asset, whoever signs. Intent holds
+//! no key to it.
 //!
 //! Signature checking and rule storage are OpenZeppelin's smart account. Each
 //! passkey gets its own context rule, and `__check_auth` ties each rule to a
@@ -20,6 +22,17 @@ use stellar_accounts::smart_account::{
     self, AuthPayload, ContextRuleType, Signer, SmartAccountError, SMART_ACCOUNT_EXTEND_AMOUNT,
     SMART_ACCOUNT_TTL_THRESHOLD,
 };
+
+mod limits;
+mod sessions;
+mod window;
+
+pub use limits::{AssetLimit, LimitInfo, PendingLimit, LIMIT_RAISE_DELAY};
+pub use sessions::{
+    Scope, Session, SessionTerms, MAX_SCOPES, MAX_SESSIONS, MAX_SESSION_DAYS, MAX_SESSION_SECONDS,
+};
+
+use sessions::SessionRef;
 
 #[cfg(test)]
 mod test;
@@ -43,6 +56,21 @@ pub enum AccountError {
     NoRecovery = 7,
     RecoveryTooEarly = 8,
     NotAuthorised = 9,
+    InvalidAmount = 10,
+    CapAboveLimit = 11,
+    NoLimitForAsset = 12,
+    PaymentCapExceeded = 13,
+    DailyLimitExceeded = 14,
+    InvalidSession = 15,
+    TooManySessions = 16,
+    SessionExists = 17,
+    SessionNotFound = 18,
+    SessionExpired = 19,
+    SessionOutOfScope = 20,
+    SessionCallCap = 21,
+    SessionDailyCap = 22,
+    SessionPeriodCap = 23,
+    SessionTotalCap = 24,
 }
 
 #[contracttype]
@@ -111,8 +139,15 @@ pub struct IntentAccount;
 
 #[contractimpl]
 impl IntentAccount {
-    /// `verifier` is the shared passkey verifier, fixed for the account's life.
-    pub fn __constructor(e: &Env, verifier: Address, main: BytesN<65>) -> Result<(), AccountError> {
+    /// The verifiers are shared by all accounts and fixed for this one's life.
+    /// `limits` are in force from the first moment.
+    pub fn __constructor(
+        e: &Env,
+        verifier: Address,
+        session_verifier: Address,
+        main: BytesN<65>,
+        limits: Vec<AssetLimit>,
+    ) -> Result<(), AccountError> {
         validate_key(&main)?;
         e.storage().instance().set(&DataKey::Verifier, &verifier);
         let rule_id = add_rule(e, &ContextRuleType::Default, "main", &main);
@@ -122,8 +157,49 @@ impl IntentAccount {
             rule_id,
         };
         set_signers(e, &vec![e, main]);
+        sessions::init(e, &session_verifier);
+        for limit in limits.iter() {
+            limits::init(e, limit)?;
+        }
         extend_ttl(e);
         Ok(())
+    }
+
+    /// The limit on an asset now. One without a limit can't be spent at all.
+    pub fn limit(e: &Env, asset: Address) -> Option<LimitInfo> {
+        limits::info(e, asset)
+    }
+
+    /// The raise waiting to replace the limit on an asset.
+    pub fn pending_limit(e: &Env, asset: Address) -> Option<PendingLimit> {
+        limits::pending(e, asset)
+    }
+
+    /// Changes a limit. Lowering is immediate and raising waits
+    /// `LIMIT_RAISE_DELAY`. Setting the current limit again cancels a raise.
+    /// Needs the main passkey.
+    pub fn set_limit(e: &Env, limit: AssetLimit) -> Result<(), AccountError> {
+        e.current_contract_address().require_auth();
+        limits::set(e, limit)
+    }
+
+    pub fn list_sessions(e: &Env) -> Vec<Session> {
+        sessions::list(e)
+    }
+
+    /// Lets an agent's ed25519 key act within `terms`. Needs the main passkey.
+    pub fn grant_session(
+        e: &Env,
+        key: BytesN<32>,
+        terms: SessionTerms,
+    ) -> Result<(), AccountError> {
+        e.current_contract_address().require_auth();
+        sessions::grant(e, key, terms)
+    }
+
+    /// Ends a session. Needs the main passkey, unless it has already expired.
+    pub fn revoke_session(e: &Env, key: BytesN<32>) -> Result<(), AccountError> {
+        sessions::revoke(e, key)
     }
 
     /// The main passkey first, then the recovery passkeys.
@@ -210,8 +286,9 @@ impl IntentAccount {
         Ok(())
     }
 
-    /// Swaps in the new main passkey once the delay has passed. Anyone may
-    /// call this: the outcome was fixed when the recovery started.
+    /// Swaps in the new main passkey once the delay has passed, and ends every
+    /// session the old one granted. Anyone may call this: the outcome was
+    /// fixed when the recovery started.
     pub fn complete_recovery(e: &Env) -> Result<(), AccountError> {
         let recovery = Self::pending_recovery(e).ok_or(AccountError::NoRecovery)?;
         if e.ledger().timestamp() < recovery.ready_at {
@@ -228,6 +305,7 @@ impl IntentAccount {
         main.key = recovery.new_main.clone();
         signers.set(0, main);
         set_signers(e, &signers);
+        sessions::revoke_all(e);
         extend_ttl(e);
         RecoveryCompleted {
             old_main,
@@ -249,20 +327,45 @@ impl CustomAccountInterface for IntentAccount {
         signatures: AuthPayload,
         auth_contexts: Vec<Context>,
     ) -> Result<(), SmartAccountError> {
-        let signers = signers(&e);
-        for (context, rule_id) in auth_contexts.iter().zip(signatures.context_rule_ids.iter()) {
-            let allowed = match signers.iter().find(|s| s.rule_id == rule_id) {
-                Some(signer) => (signer.role == Role::Recovery) == is_start_recovery(&e, &context),
-                None => false,
-            };
-            if !allowed {
-                panic_with_error!(&e, AccountError::NotAuthorised);
-            }
+        let rule_ids = &signatures.context_rule_ids;
+        let session = rule_ids.first().and_then(|id| sessions::by_rule(&e, id));
+        let allowed = match &session {
+            Some(session) => rule_ids.iter().all(|id| id == session.rule_id),
+            None => are_allowed(&e, rule_ids, &auth_contexts),
+        };
+        if !allowed {
+            panic_with_error!(&e, AccountError::NotAuthorised);
         }
         smart_account::do_check_auth(&e, &signature_payload, &signatures, &auth_contexts)?;
+        if let Err(error) = spend(&e, session, &auth_contexts) {
+            panic_with_error!(&e, error);
+        }
         extend_ttl(&e);
         Ok(())
     }
+}
+
+/// Whether each passkey named may authorise the call it is named for.
+fn are_allowed(e: &Env, rule_ids: &Vec<u32>, contexts: &Vec<Context>) -> bool {
+    let signers = signers(e);
+    contexts.iter().zip(rule_ids.iter()).all(|(context, id)| {
+        match signers.iter().find(|s| s.rule_id == id) {
+            Some(signer) => (signer.role == Role::Recovery) == is_start_recovery(e, &context),
+            None => false,
+        }
+    })
+}
+
+fn spend(
+    e: &Env,
+    session: Option<SessionRef>,
+    contexts: &Vec<Context>,
+) -> Result<(), AccountError> {
+    let outgoing = limits::outgoing(e, contexts)?;
+    if let Some(session) = session {
+        sessions::spend(e, session, contexts, &outgoing)?;
+    }
+    limits::spend(e, &outgoing)
 }
 
 /// The one call a recovery passkey may authorise, and only it may.

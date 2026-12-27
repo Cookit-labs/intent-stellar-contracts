@@ -12,7 +12,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype,
-    deploy::DeployerWithAddress, Address, Bytes, BytesN, ContractExecutable, Env,
+    deploy::DeployerWithAddress, Address, Bytes, BytesN, ContractExecutable, Env, Vec,
 };
 
 #[cfg(test)]
@@ -23,6 +23,7 @@ mod test;
 #[repr(u32)]
 pub enum FactoryError {
     InvalidKey = 1,
+    InvalidLimit = 2,
 }
 
 #[contractevent]
@@ -32,6 +33,16 @@ pub struct AccountDeployed {
     pub key: BytesN<65>,
 }
 
+/// The account contract's `AssetLimit`. Importing it would put the account's
+/// functions into this contract.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetLimit {
+    pub asset: Address,
+    pub daily: i128,
+    pub per_payment: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -39,6 +50,10 @@ pub struct Config {
     pub account_wasm: BytesN<32>,
     /// The shared passkey verifier every account is bound to.
     pub verifier: Address,
+    /// The shared agent session verifier every account is bound to.
+    pub session_verifier: Address,
+    /// What every account starts with. Its owner can change them later.
+    pub limits: Vec<AssetLimit>,
 }
 
 #[contracttype]
@@ -56,12 +71,28 @@ pub struct IntentFactory;
 #[contractimpl]
 impl IntentFactory {
     /// `account_wasm` must already be uploaded to this network.
-    pub fn __constructor(e: &Env, account_wasm: BytesN<32>, verifier: Address) {
+    pub fn __constructor(
+        e: &Env,
+        account_wasm: BytesN<32>,
+        verifier: Address,
+        session_verifier: Address,
+        limits: Vec<AssetLimit>,
+    ) -> Result<(), FactoryError> {
+        // An account refuses these, so none could ever be opened.
+        if limits
+            .iter()
+            .any(|l| l.per_payment < 0 || l.per_payment > l.daily)
+        {
+            return Err(FactoryError::InvalidLimit);
+        }
         let config = Config {
             account_wasm,
             verifier,
+            session_verifier,
+            limits,
         };
         e.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
     }
 
     pub fn config(e: &Env) -> Config {
@@ -93,7 +124,12 @@ impl IntentFactory {
             let config = Self::config(e);
             deployer.deploy_contract(
                 ContractExecutable::Wasm(config.account_wasm),
-                (config.verifier, key.clone()),
+                (
+                    config.verifier,
+                    config.session_verifier,
+                    key.clone(),
+                    config.limits,
+                ),
             );
             AccountDeployed {
                 account: account.clone(),
