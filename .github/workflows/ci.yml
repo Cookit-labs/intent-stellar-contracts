@@ -58,8 +58,14 @@ jobs:
       - name: Build contract WASM
         run: stellar contract build
 
-      - name: Report WASM size
+      - name: Report WASM size and hash
         run: |
           for f in target/wasm32v1-none/release/*.wasm; do
-            echo "$(basename "$f"): $(stat -c%s "$f") bytes"
+            echo "$(basename "$f"): $(stat -c%s "$f") bytes, sha256 $(sha256sum "$f" | cut -d' ' -f1)"
           done
+
+      - name: Keep the WASM for deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: target/wasm32v1-none/release/*.wasm

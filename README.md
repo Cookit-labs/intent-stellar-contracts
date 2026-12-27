@@ -10,11 +10,10 @@ which targets Arc. Same security model, different platform.
 **Status:** escrow, settlement, and the agent registry are implemented, tested,
 and deployed to Stellar testnet.
 
-**Next: the passkey smart wallet.** This repo is where Intent's Soroban smart
-wallet will live: the account behind the mobile neobank, opened with Face ID or
-a fingerprint instead of a seed phrase, so paying a bill or sending naira needs
-no crypto setup. It is the first contract the live product needs. Today the
-app in [Cookit-labs/Intent](https://github.com/Cookit-labs/Intent) builds its
+**The passkey smart account** is the account behind the mobile neobank, opened
+with Face ID or a fingerprint instead of a seed phrase. It runs on testnet and
+is unaudited. See [Smart account](#smart-account). Today the app in
+[Cookit-labs/Intent](https://github.com/Cookit-labs/Intent) builds its
 transactions against existing Stellar protocols and does not call the escrow
 contracts below.
 
@@ -28,9 +27,97 @@ violating execution reverts.
 Intent runs on multiple chains, with one backend coordinating them. The chain
 layer is what differs; the auction, scoring, and reputation are shared.
 
+## Smart account
+
+`contracts/account` is one user's account. `contracts/webauthn-verifier` checks
+passkey signatures for all of them. Signature checking and rule storage come
+from OpenZeppelin's `stellar-accounts`, pinned to 0.8.0.
+
+| Passkey | How many | Can do |
+|---------|----------|--------|
+| Main | exactly 1 | Spend, add and remove recovery passkeys, cancel a recovery |
+| Recovery | 0 to 3 | Start a recovery, and nothing else |
+
+Intent holds no key to any account.
+
+**Recovery.** A recovery passkey calls `start_recovery` with the new main
+passkey. After 48 hours anyone can call `complete_recovery`, which swaps the old
+main passkey for the new one in a single step. Until then the main passkey keeps
+working and can call `cancel_recovery`. Removing a recovery passkey also cancels
+a pending recovery, since that passkey may have started it.
+
+**What a passkey signs.** Not Soroban's payload directly. It signs
+`sha256(XDR({ account, context_rule_ids, signature_payload }))`, so a signature
+can't be moved to another account or another rule. `list_signers` returns the
+`rule_id` each passkey must name. `scripts/passkey/chain.mjs` is a working client.
+Signatures must be 64-byte `r || s` with a low S.
+
+**Holding USDC.** A contract account needs no trustline. The testnet check sends
+USDC straight to a new account.
+
+**Storage.** Entries live for 30 days and are extended each time the account
+signs. An account left idle for longer is archived, not lost: it has to be
+restored before its next use.
+
+**Not here yet:** spending limits and agent sessions
+([#7](https://github.com/Cookit-labs/intent-stellar-contracts/issues/7)), the
+factory ([#8](https://github.com/Cookit-labs/intent-stellar-contracts/issues/8)),
+and code upgrades. A deployed account can't change its code.
+
+### On testnet
+
+[`deployments/testnet-account.json`](deployments/testnet-account.json) has the
+verifier's id, both wasm hashes and the commit they were built from. The hashes
+are for a **Linux x86-64** build: Rust's output depends on the machine it is
+compiled on, and the same source gives the account a different hash on Windows.
+To reproduce them, check out that commit on Linux and run
+`stellar contract build` with Stellar CLI 27.1.0. The Rust version is pinned in
+`rust-toolchain.toml`. CI does this whenever the file changes.
+
+To redeploy, download the `wasm` artifact from a CI run and pass its folder and
+commit: `npm run deploy -- <folder> <commit>`.
+
+The live check creates passkeys with Chrome's virtual authenticator, sends USDC
+and starts a recovery. It needs Google Chrome:
+
+```bash
+cd scripts/passkey
+npm install
+npm run check
+npm run finish-recovery   # 48 hours later
+```
+
+### Threat model
+
+| Attacker has | Can | Can't |
+|--------------|-----|-------|
+| The phone, locked | Nothing | Sign without a face, fingerprint or device PIN. The contract refuses a passkey used without one |
+| The phone, and can unlock it | Spend everything, since there is no spending limit until #7. Cancel the owner's recovery, or add a recovery passkey of their own and take the account over after 48 hours | Take the account over any sooner |
+| A recovery passkey | Start a recovery | Spend, or finish while the owner still has the main passkey and cancels within 48 hours |
+| A recovery passkey, and the owner has lost the main one | Take the account after 48 hours | Do it sooner |
+| Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, add a passkey or finish a recovery early. Nothing happens without a passkey |
+| Nothing but the account's address | Finish a recovery whose 48 hours have passed, which only installs the passkey already chosen | Anything else |
+
+**After a recovery, review the recovery passkeys.** They all survive it, so one
+added by a thief could start another recovery.
+
+**Check a public key before registering it.** The contract checks its length and
+prefix, not that the point is on the P-256 curve. A malformed recovery passkey
+never works, and a malformed new main passkey locks spending until another
+recovery. Clients must validate the key first.
+
+Two more things the contract does not check, following OpenZeppelin: the website or
+app that asked for the signature (origin and RP ID), and the passkey's signature
+counter. The phone enforces the first. Soroban's nonces prevent replay without
+the second.
+
+If the main passkey and every recovery passkey are lost, the funds are lost.
+
 ## Deployed contracts
 
-Stellar testnet. Machine-readable copy in [`deployments/testnet.json`](deployments/testnet.json).
+Escrow, settlement and registry on Stellar testnet. Machine-readable copy in
+[`deployments/testnet.json`](deployments/testnet.json). These were built with
+`soroban-sdk` 23, so their hashes don't match a build of the current source.
 
 | Contract | Id |
 |----------|-----|
@@ -96,8 +183,8 @@ cargo test              # native tests, fast
 stellar contract build  # compile to WASM
 ```
 
-Requires Rust stable and the [Stellar CLI](https://developers.stellar.org/docs/tools/cli).
-The `wasm32v1-none` target is pinned in `rust-toolchain.toml`.
+Requires Rust (version pinned in `rust-toolchain.toml`) and the [Stellar CLI](https://developers.stellar.org/docs/tools/cli).
+The `wasm32v1-none` target is pinned there too.
 
 ## Testing
 
@@ -106,8 +193,6 @@ cargo test --workspace
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-
-23 tests currently pass.
 
 **`cargo test` runs natively, not on-chain.** It exercises contract logic
 through Soroban's test environment, which is faithful for logic but does not
@@ -156,8 +241,12 @@ are the right set — these contracts are unaudited.
 ## Layout
 
 ```
-contracts/escrow/     IntentEscrow — custody
-contracts/settlement/ not yet written
+contracts/account/            Smart account opened with a passkey
+contracts/webauthn-verifier/  Passkey signature checks, shared by all accounts
+contracts/escrow/             Custody
+contracts/settlement/         Pays the winning agent and records the outcome
+contracts/registry/           Agents and their reputation
+scripts/passkey/              Testnet deployment and live check for the account
 ```
 
 ## Related

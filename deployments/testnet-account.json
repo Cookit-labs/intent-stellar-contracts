@@ -1,0 +1,12 @@
+{
+  "network": "testnet",
+  "commit": "a50d2cf43ee38c4057c0c433d012898a84457aee",
+  "deployedAt": "2026-12-26T17:04:22.688Z",
+  "verifier": {
+    "id": "CDHQ3QCOREMQPMEA6ILB2OHORDTJDATB2VCBND4BRY3DXJVTCX6KQ2T5",
+    "wasmHash": "1f48de8be58527929a330168fbf8e73851e89d4bb67fa92612d229636e347665"
+  },
+  "account": {
+    "wasmHash": "1d82558c4f832254e9ba58112aee26f36f9156af6144540bcad090dffbbf22c3"
+  }
+}
