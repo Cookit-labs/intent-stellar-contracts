@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
+  Account,
   Address,
   Asset,
   Contract,
@@ -44,6 +45,17 @@ async function build(payer, operation) {
     .addOperation(operation)
     .setTimeout(120)
     .build()
+}
+
+/** Asks the network whether it would accept an operation. Needs no account. */
+export async function dryRun(operation) {
+  const nobody = new Account(Keypair.random().publicKey(), '0')
+  return simulate(
+    new TransactionBuilder(nobody, { fee: '1000000', networkPassphrase: Networks.TESTNET })
+      .addOperation(operation)
+      .setTimeout(120)
+      .build()
+  )
 }
 
 async function simulate(tx) {

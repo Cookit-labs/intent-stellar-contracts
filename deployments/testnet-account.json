@@ -1,7 +1,11 @@
 {
   "network": "testnet",
-  "commit": "a50d2cf43ee38c4057c0c433d012898a84457aee",
-  "deployedAt": "2026-12-26T17:04:22.688Z",
+  "commit": "472fdb99a863ac60cf21d52a230f26b4d97de703",
+  "deployedAt": "2026-12-27T01:23:37.137Z",
+  "factory": {
+    "id": "CC6EMJCPJIT4TGJMP4VDMSZ36YC5QDUVLUWG4LEXYP32OUXORZU4XERV",
+    "wasmHash": "503d3ebe3bf6853300786a5fc20e50ef4ff9249f1e26d41c59039f7acde37834"
+  },
   "verifier": {
     "id": "CDHQ3QCOREMQPMEA6ILB2OHORDTJDATB2VCBND4BRY3DXJVTCX6KQ2T5",
     "wasmHash": "1f48de8be58527929a330168fbf8e73851e89d4bb67fa92612d229636e347665"

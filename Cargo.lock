@@ -924,6 +924,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "intent-factory"
+version = "0.1.0"
+dependencies = [
+ "intent-account",
+ "intent-webauthn-verifier",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "intent-registry"
 version = "0.1.0"
 dependencies = [
