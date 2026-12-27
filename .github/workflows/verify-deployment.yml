@@ -29,6 +29,7 @@ jobs:
             echo "commit=$commit"
             echo "factory=$(jq -er .factory.wasmHash "$file")"
             echo "account=$(jq -er .account.wasmHash "$file")"
+            echo "session_verifier=$(jq -er .sessionVerifier.wasmHash "$file")"
             echo "verifier=$(jq -er .verifier.wasmHash "$file")"
           } >> "$GITHUB_OUTPUT"
 
@@ -53,11 +54,13 @@ jobs:
         env:
           FACTORY: ${{ steps.record.outputs.factory }}
           ACCOUNT: ${{ steps.record.outputs.account }}
+          SESSION_VERIFIER: ${{ steps.record.outputs.session_verifier }}
           VERIFIER: ${{ steps.record.outputs.verifier }}
         run: |
           cd target/wasm32v1-none/release
           sha256sum --check <<EOF
           $FACTORY  intent_factory.wasm
           $ACCOUNT  intent_account.wasm
+          $SESSION_VERIFIER  intent_session_verifier.wasm
           $VERIFIER  intent_webauthn_verifier.wasm
           EOF

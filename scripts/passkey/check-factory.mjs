@@ -58,7 +58,7 @@ const paid = await callAsAccount({
   payer,
   account,
   verifier: verifier.id,
-  passkey,
+  key: passkey,
   ruleId: 0,
   contract: USDC_CONTRACT,
   fn: 'transfer',

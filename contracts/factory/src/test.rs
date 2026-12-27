@@ -1,15 +1,16 @@
 extern crate std;
 
-use intent_account::{IntentAccountClient, Role};
+use intent_account::{IntentAccountClient, LimitInfo, Role};
+use intent_session_verifier::SessionVerifier;
 use intent_webauthn_verifier::WebauthnVerifier;
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Bytes, BytesN, Env,
+    vec, Address, Bytes, BytesN, Env,
 };
 use std::{format, path::PathBuf, string::String, vec::Vec};
 
-use crate::{FactoryError, IntentFactory, IntentFactoryClient};
+use crate::{AssetLimit, FactoryError, IntentFactory, IntentFactoryClient};
 
 /// Addresses computed off-chain by `scripts/passkey/address.mjs`.
 const VECTORS: &str = include_str!("address_vectors.txt");
@@ -29,6 +30,8 @@ fn account_wasm() -> Vec<u8> {
 struct Setup {
     e: Env,
     verifier: Address,
+    session_verifier: Address,
+    limit: AssetLimit,
     account_wasm: BytesN<32>,
     factory: Address,
 }
@@ -42,16 +45,29 @@ impl Setup {
 
     fn at(e: Env, factory: Address) -> Self {
         let verifier = e.register(WebauthnVerifier, ());
+        let session_verifier = e.register(SessionVerifier, ());
+        let limit = AssetLimit {
+            asset: Address::generate(&e),
+            daily: 500,
+            per_payment: 200,
+        };
         let wasm = Bytes::from_slice(&e, &account_wasm());
         let account_wasm = e.deployer().upload_contract_wasm(wasm);
         e.register_at(
             &factory,
             IntentFactory,
-            (account_wasm.clone(), verifier.clone()),
+            (
+                account_wasm.clone(),
+                verifier.clone(),
+                session_verifier.clone(),
+                vec![&e, limit.clone()],
+            ),
         );
         Self {
             e,
             verifier,
+            session_verifier,
+            limit,
             account_wasm,
             factory,
         }
@@ -98,6 +114,44 @@ fn a_deployed_account_belongs_only_to_its_passkey() {
     assert_eq!(signers.len(), 1);
     assert_eq!(signers.get(0).unwrap().key, s.key(1));
     assert_eq!(signers.get(0).unwrap().role, Role::Main);
+}
+
+#[test]
+fn a_deployed_account_starts_with_the_factorys_limits() {
+    let s = Setup::new();
+    let account = s.client().deploy(&s.key(1), &s.salt(0));
+    let limit = IntentAccountClient::new(&s.e, &account).limit(&s.limit.asset);
+    assert_eq!(
+        limit,
+        Some(LimitInfo {
+            daily: 500,
+            per_payment: 200,
+            spent: 0
+        })
+    );
+}
+
+/// Its accounts could never open, and money may already be at their addresses.
+#[test]
+fn a_factory_with_limits_its_accounts_would_refuse_is_never_created() {
+    let s = Setup::new();
+    for (daily, per_payment) in [(100, 101), (-1, -1)] {
+        let limit = AssetLimit {
+            daily,
+            per_payment,
+            ..s.limit.clone()
+        };
+        let args = (
+            s.account_wasm.clone(),
+            s.verifier.clone(),
+            s.session_verifier.clone(),
+            vec![&s.e, limit],
+        );
+        let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.e.register(IntentFactory, args)
+        }));
+        assert!(created.is_err());
+    }
 }
 
 #[test]
@@ -181,6 +235,8 @@ fn the_configuration_is_readable() {
     let config = s.client().config();
     assert_eq!(config.account_wasm, s.account_wasm);
     assert_eq!(config.verifier, s.verifier);
+    assert_eq!(config.session_verifier, s.session_verifier);
+    assert_eq!(config.limits, vec![&s.e, s.limit.clone()]);
 }
 
 #[test]

@@ -37,7 +37,7 @@ const spend = (passkey) =>
     payer,
     account,
     verifier: deployment().verifier.id,
-    passkey,
+    key: passkey,
     ruleId: 0,
     contract: USDC_CONTRACT,
     fn: 'transfer',
