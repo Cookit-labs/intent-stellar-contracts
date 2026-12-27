@@ -35,9 +35,6 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace
-
       # Downloaded directly rather than via cargo install or the vendor
       # action. cargo install pulls a dependency chain that no longer compiles
       # on current Rust, and stellar/stellar-cli@main 404s fetching its binary.
@@ -58,6 +55,10 @@ jobs:
       - name: Build contract WASM
         run: stellar contract build
 
+      # After the build: the factory's tests deploy the account wasm.
+      - name: Test
+        run: cargo test --workspace
+
       - name: Report WASM size and hash
         run: |
           for f in target/wasm32v1-none/release/*.wasm; do
@@ -69,3 +70,20 @@ jobs:
         with:
           name: wasm
           path: target/wasm32v1-none/release/*.wasm
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Test the address helper
+        working-directory: scripts/passkey
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+        run: |
+          npm ci
+          npm test
+
+      - name: Dry run the testnet deployment
+        working-directory: scripts/passkey
+        run: npm run deploy -- ../../target/wasm32v1-none/release --dry-run
