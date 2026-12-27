@@ -103,7 +103,7 @@ export async function buyUsdc(payer, amount) {
   if (!response.ok) throw new Error(`could not buy USDC: ${await response.text()}`)
 }
 
-function struct(fields) {
+export function struct(fields) {
   return xdr.ScVal.scvMap(
     Object.keys(fields)
       .sort()
@@ -111,19 +111,25 @@ function struct(fields) {
   )
 }
 
+/** A call and every call inside it. Each one needs the signer's rule id. */
+function countCalls(invocation) {
+  return invocation.subInvocations.reduce((sum, inner) => sum + countCalls(inner), 1)
+}
+
 /**
- * Calls a contract with the smart account's approval, given by a passkey.
+ * Calls a contract with the smart account's approval, given by `key`: a passkey
+ * or an agent's session key.
  *
- * The passkey does not sign Soroban's payload directly. It signs a digest over
- * the account, that payload and the context rules used, so a signature can't be
+ * The key does not sign Soroban's payload directly. It signs a digest over the
+ * account, that payload and the context rules used, so a signature can't be
  * moved to another account or rule.
  */
-export async function callAsAccount({ payer, account, verifier, passkey, ruleId, contract, fn, args }) {
+export async function callAsAccount({ payer, account, verifier, key, ruleId, contract, fn, args }) {
   const target = new Contract(contract)
   const recorded = await simulate(await build(payer, target.call(fn, ...args)))
-  const ruleIds = xdr.ScVal.scvVec([xdr.ScVal.scvU32(ruleId)])
 
-  const approve = async (_preimage, payload) => {
+  const approve = (calls) => async (_preimage, payload) => {
+    const ruleIds = xdr.ScVal.scvVec(Array(calls).fill(xdr.ScVal.scvU32(ruleId)))
     const digest = sha256(
       struct({
         account: address(account),
@@ -131,17 +137,12 @@ export async function callAsAccount({ payer, account, verifier, passkey, ruleId,
         signature_payload: bytes(payload),
       }).toXdr()
     )
-    const { publicKey, signature, authenticatorData, clientData } = await passkey.sign(digest)
     const signer = xdr.ScVal.scvVec([
       xdr.ScVal.scvSymbol('External'),
       address(verifier),
-      bytes(publicKey),
+      bytes(key.publicKey),
     ])
-    const proof = struct({
-      signature: bytes(signature),
-      authenticator_data: bytes(authenticatorData),
-      client_data: bytes(clientData),
-    }).toXdr()
+    const proof = await key.prove(digest)
     return {
       signatureScVal: struct({
         context_rule_ids: ruleIds,
@@ -151,7 +152,7 @@ export async function callAsAccount({ payer, account, verifier, passkey, ruleId,
   }
   const auth = await Promise.all(
     recorded.result.auth.map((entry) =>
-      authorizeEntry(entry, approve, recorded.latestLedger + 100, Networks.TESTNET)
+      authorizeEntry(entry, approve(countCalls(entry.rootInvocation)), recorded.latestLedger + 100, Networks.TESTNET)
     )
   )
 
@@ -164,6 +165,14 @@ export async function read(payer, contract, fn, ...args) {
   return result.result.retval
 }
 
+/** An agent's session key. */
+export function sessionKey() {
+  const key = Keypair.random()
+  return { publicKey: key.rawPublicKey(), prove: async (digest) => key.sign(digest) }
+}
+
+export const limit = ({ asset, daily, perPayment = daily }) =>
+  struct({ asset: address(asset), daily: i128(daily), per_payment: i128(perPayment) })
 export const address = (value) => new Address(value).toScVal()
 export const bytes = (value) => xdr.ScVal.scvBytes(value)
 export const i128 = (value) => nativeToScVal(value, { type: 'i128' })

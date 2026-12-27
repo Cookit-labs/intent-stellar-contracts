@@ -30,13 +30,15 @@ layer is what differs; the auction, scoring, and reputation are shared.
 ## Smart account
 
 `contracts/account` is one user's account. `contracts/webauthn-verifier` checks
-passkey signatures for all of them. Signature checking and rule storage come
+passkey signatures for all of them, and `contracts/session-verifier` checks agent
+signatures. Signature checking and rule storage come
 from OpenZeppelin's `stellar-accounts`, pinned to 0.8.0.
 
-| Passkey | How many | Can do |
-|---------|----------|--------|
-| Main | exactly 1 | Spend, add and remove recovery passkeys, cancel a recovery |
-| Recovery | 0 to 3 | Start a recovery, and nothing else |
+| Key | How many | Can do |
+|-----|----------|--------|
+| Main passkey | exactly 1 | Spend within the limits, change them, grant and revoke agent sessions, add and remove recovery passkeys, cancel a recovery |
+| Recovery passkey | 0 to 3 | Start a recovery, and nothing else |
+| Agent session | 0 to 10 | Make the calls it was granted, within its caps and the account's limits, until it expires |
 
 Intent holds no key to any account.
 
@@ -46,7 +48,52 @@ main passkey for the new one in a single step. Until then the main passkey keeps
 working and can call `cancel_recovery`. Removing a recovery passkey also cancels
 a pending recovery, since that passkey may have started it.
 
-**What a passkey signs.** Not Soroban's payload directly. It signs
+A finished recovery also ends every agent session. Spending limits stay as they are.
+
+**Spending limits.** Each asset has a daily limit and a cap per payment, which
+hold for the main passkey and agents alike. An asset without a limit can't be
+spent.
+
+- The day is a rolling 24 hours, counted in hourly steps. Spending stops counting
+  between 24 and 25 hours later, never sooner.
+- `transfer`, `approve` and `burn` of the account's own tokens count. An approval
+  counts in full when it is given, whether or not it is used.
+- The cap applies to everything one signature approves, taken together. Set it
+  equal to the daily limit for no separate cap.
+- `set_limit` lowers a limit at once and raises it after 24 hours. `pending_limit`
+  shows a raise that is waiting. Setting the current limit again cancels it, and
+  asking for another raise restarts the wait. A limit for a new asset is a raise.
+- New accounts start with the factory's limits, readable with `config`.
+- Amounts are in the asset, not dollars. The app converts a dollar limit when the
+  user sets it, and there is no price feed on-chain.
+
+**Agent sessions.** `grant_session` lets an ed25519 key held by an agent act
+without the passkey, within these terms:
+
+- **Which calls:** up to 8 pairs of contract and function, never the account
+  itself. So a session can't add passkeys, change limits, start a recovery or
+  grant sessions.
+- **Which arguments:** `pins` fixes arguments by position. Any argument that isn't
+  pinned must be a number, a boolean or the account's own address. A session that
+  pays someone must pin the recipient, and one that swaps must pin the route.
+- **Which asset and how much:** one asset, with a cap per call and per day, and
+  optionally per period of 1 to 180 days and in total. A period is rolling too,
+  counted in steps of 1/24 of its length.
+- **Until when:** at most 180 days.
+
+`revoke_session` works at once and needs the main passkey, except that anyone can
+clear an expired session. `list_sessions` returns the `rule_id` a session's
+signature must name, once for each call it approves.
+
+**What limits and sessions don't cover:**
+
+- Value that leaves without the account's own `transfer`, `approve` or `burn`. For
+  example, the main passkey can tell a lending pool to pay a withdrawal to someone
+  else, and that isn't counted.
+- The price of an agent's swap. The minimum it accepts is a number, so it isn't
+  pinned, and a stolen session key could accept a bad price up to its caps.
+
+**What a key signs.** Not Soroban's payload directly. It signs
 `sha256(XDR({ account, context_rule_ids, signature_payload }))`, so a signature
 can't be moved to another account or another rule. `list_signers` returns the
 `rule_id` each passkey must name. `scripts/passkey/chain.mjs` is a working client.
@@ -75,17 +122,15 @@ deployment as part of their first transaction.
   gives different addresses. Keep the old one for the addresses it already gave out.
 
 **Storage.** Entries live for 30 days and are extended each time the account
-signs. An account left idle for longer is archived, not lost: it has to be
+signs. A limit or session is extended when it is used. An account left idle for longer is archived, not lost: it has to be
 restored before its next use.
 
-**Not here yet:** spending limits and agent sessions
-([#7](https://github.com/Cookit-labs/intent-stellar-contracts/issues/7)) and code
-upgrades. A deployed account can't change its code.
+**Not here yet:** code upgrades. A deployed account can't change its code.
 
 ### On testnet
 
 [`deployments/testnet-account.json`](deployments/testnet-account.json) has the
-ids of the factory and the verifier, the three wasm hashes and the commit they
+ids of the factory and the two verifiers, the four wasm hashes and the commit they
 were built from. The hashes
 are for a **Linux x86-64** build: Rust's output depends on the machine it is
 compiled on, and the same source gives the account a different hash on Windows.
@@ -104,6 +149,7 @@ cd scripts/passkey
 npm install
 npm run check
 npm run check-factory     # receives USDC before the account exists, then spends it
+npm run check-sessions    # an agent pays a bill within its cap, and is refused past it
 npm run finish-recovery   # 48 hours later
 ```
 
@@ -112,10 +158,11 @@ npm run finish-recovery   # 48 hours later
 | Attacker has | Can | Can't |
 |--------------|-----|-------|
 | The phone, locked | Nothing | Sign without a face, fingerprint or device PIN. The contract refuses a passkey used without one |
-| The phone, and can unlock it | Spend everything, since there is no spending limit until #7. Cancel the owner's recovery, or add a recovery passkey of their own and take the account over after 48 hours | Take the account over any sooner |
+| The phone, and can unlock it | Spend up to the daily limit each day, and raise it after 24 hours. Cancel the owner's recovery, or add a recovery passkey of their own and take the account over after 48 hours | Take the account over any sooner |
 | A recovery passkey | Start a recovery | Spend, or finish while the owner still has the main passkey and cancels within 48 hours |
 | A recovery passkey, and the owner has lost the main one | Take the account after 48 hours | Do it sooner |
-| Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, add a passkey or finish a recovery early. Nothing happens without a passkey |
+| An agent's session key | Make that session's calls within its caps until it expires or is revoked | Pay anyone it wasn't granted, pass the account's limits, or change the account |
+| Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, add a passkey or finish a recovery early. If it holds a session key, it can do what that session allows and nothing more |
 | Nothing but the account's address or public key | Deploy the account early, which gives it to its owner. Finish a recovery whose 48 hours have passed, which only installs the passkey already chosen | Anything else |
 
 **After a recovery, review the recovery passkeys.** They all survive it, so one
@@ -267,6 +314,7 @@ are the right set — these contracts are unaudited.
 contracts/account/            Smart account opened with a passkey
 contracts/factory/            Opens smart accounts at addresses known in advance
 contracts/webauthn-verifier/  Passkey signature checks, shared by all accounts
+contracts/session-verifier/   Agent signature checks, shared by all accounts
 contracts/escrow/             Custody
 contracts/settlement/         Pays the winning agent and records the outcome
 contracts/registry/           Agents and their reputation

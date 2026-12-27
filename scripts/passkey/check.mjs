@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import { Address, Operation, scValToNative } from '@stellar/stellar-sdk'
+import { Address, Operation, scValToNative, xdr } from '@stellar/stellar-sdk'
 import {
   STATE,
   USDC_CONTRACT,
@@ -14,13 +14,14 @@ import {
   callAsAccount,
   deployment,
   i128,
+  limit,
   read,
   sponsor,
   submit,
 } from './chain.mjs'
 import { openAuthenticator } from './passkey.mjs'
 
-const { verifier, account: code } = deployment()
+const { verifier, sessionVerifier, account: code } = deployment()
 const payer = await sponsor()
 const phone = await openAuthenticator()
 const [main, recovery, newMain] = [
@@ -35,7 +36,12 @@ const created = await submit(
     address: new Address(payer.publicKey()),
     wasmHash: Buffer.from(code.wasmHash, 'hex'),
     salt: randomBytes(32),
-    constructorArgs: [address(verifier.id), bytes(main.publicKey)],
+    constructorArgs: [
+      address(verifier.id),
+      address(sessionVerifier.id),
+      bytes(main.publicKey),
+      xdr.ScVal.scvVec([limit({ asset: USDC_CONTRACT, daily: 100_000_000n })]),
+    ],
   })
 )
 const account = Address.fromScVal(created.value).toString()
@@ -43,8 +49,8 @@ console.log('account', account)
 
 const balance = async () =>
   scValToNative(await read(payer, USDC_CONTRACT, 'balance', address(account)))
-const as = (passkey, ruleId, contract, fn, args) =>
-  callAsAccount({ payer, account, verifier: verifier.id, passkey, ruleId, contract, fn, args })
+const as = (key, ruleId, contract, fn, args) =>
+  callAsAccount({ payer, account, verifier: verifier.id, key, ruleId, contract, fn, args })
 const transfer = [address(account), address(payer.publicKey()), i128(10_000_000n)]
 
 await buyUsdc(payer, '5')

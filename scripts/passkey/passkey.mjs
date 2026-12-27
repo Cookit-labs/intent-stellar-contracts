@@ -1,4 +1,5 @@
 import { chromium } from 'playwright'
+import { bytes, struct } from './chain.mjs'
 
 const RP_ID = 'runintent.xyz'
 const P256_ORDER = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551')
@@ -28,7 +29,7 @@ export async function openAuthenticator() {
   const passkey = (id, publicKey) => ({
     id,
     publicKey,
-    sign: async (challenge) => ({ publicKey, ...(await sign(page, id, challenge)) }),
+    prove: (digest) => sign(page, id, digest),
   })
 
   return {
@@ -89,11 +90,11 @@ async function sign(page, id, challenge) {
     },
     { id: [...id], challenge: [...challenge], rpId: RP_ID }
   )
-  return {
-    signature: derToCompact(Buffer.from(result.der)),
-    authenticatorData: Buffer.from(result.authenticatorData),
-    clientData: Buffer.from(result.clientData),
-  }
+  return struct({
+    signature: bytes(derToCompact(Buffer.from(result.der))),
+    authenticator_data: bytes(Buffer.from(result.authenticatorData)),
+    client_data: bytes(Buffer.from(result.clientData)),
+  }).toXdr()
 }
 
 /** Passkeys return DER with any S. Stellar takes 64-byte `r || s` with a low S. */
