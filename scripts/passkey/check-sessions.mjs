@@ -11,6 +11,7 @@ import {
   callAsAccount,
   deployment,
   i128,
+  limit,
   read,
   sessionKey,
   sponsor,
@@ -21,7 +22,8 @@ import { openAuthenticator } from './passkey.mjs'
 
 const USDC = 10_000_000n
 const REFUSED = {
-  dailyLimit: /Error\(Contract, #14\)/,
+  // The cap per payment equals the daily limit here, and is checked first.
+  dailyLimit: /Error\(Contract, #13\)/,
   revoked: /Error\(Contract, #9\)/,
   scope: /Error\(Contract, #20\)/,
   callCap: /Error\(Contract, #21\)/,
@@ -29,9 +31,9 @@ const REFUSED = {
 }
 
 const { factory, verifier, sessionVerifier } = deployment()
-const [payer, stranger] = [await sponsor(), await sponsor()]
+const payer = await sponsor()
 const phone = await openAuthenticator()
-const passkey = await phone.create('main')
+const [passkey, another] = [await phone.create('main'), await phone.create('another')]
 
 const invoke = (contract, fn, args) =>
   submit(payer, Operation.invokeContractFunction({ contract, function: fn, args }))
@@ -52,12 +54,13 @@ const to = (recipient, amount) => [address(account), address(recipient), i128(am
 const balance = async () =>
   scValToNative(await read(payer, USDC_CONTRACT, 'balance', address(account)))
 
-const limit = scValToNative(await read(payer, account, 'limit', address(USDC_CONTRACT)))
+const lower = limit({ asset: USDC_CONTRACT, daily: 3n * USDC })
+console.log('lowered the daily limit to 3 USDC', (await byPasskey(account, 'set_limit', [lower])).hash)
 await assert.rejects(
-  byPasskey(USDC_CONTRACT, 'transfer', to(payer.publicKey(), limit.daily + 1n)),
+  byPasskey(USDC_CONTRACT, 'transfer', to(payer.publicKey(), 3n * USDC + 1n)),
   REFUSED.dailyLimit
 )
-console.log('the passkey was refused one unit over the daily limit of', limit.daily)
+console.log('the passkey was refused one unit over it')
 
 const agent = sessionKey()
 const payee = payer.publicKey()
@@ -98,7 +101,8 @@ const pay = (recipient, amount) => byAgent(USDC_CONTRACT, 'transfer', to(recipie
 
 await assert.rejects(pay(payee, USDC + 1n), REFUSED.callCap)
 console.log('the agent was refused one unit over its cap')
-await assert.rejects(pay(stranger.publicKey(), 1n), REFUSED.scope)
+// A contract, since it can receive USDC without a trustline.
+await assert.rejects(pay(factory.id, 1n), REFUSED.scope)
 console.log('the agent was refused another recipient')
 
 const paid = await pay(payee, USDC)
@@ -107,7 +111,7 @@ console.log('the agent paid 1 USDC, its whole cap', paid.hash)
 
 await assert.rejects(pay(payee, USDC), REFUSED.dailyCap)
 console.log('the agent was refused one unit over its daily cap')
-await assert.rejects(byAgent(account, 'add_signer', [bytes(passkey.publicKey)]), REFUSED.scope)
+await assert.rejects(byAgent(account, 'add_signer', [bytes(another.publicKey)]), REFUSED.scope)
 console.log('the agent was refused adding a passkey')
 
 const revoked = await byPasskey(account, 'revoke_session', [bytes(agent.publicKey)])

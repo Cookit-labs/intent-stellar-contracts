@@ -58,9 +58,18 @@ export async function dryRun(operation) {
   )
 }
 
+/** The network only says an account refused. Its reason is in the events. */
+function contractErrors(events) {
+  const topics = events.flatMap(({ event }) => event.body.v0.topics)
+  const codes = topics.map((topic) => JSON.parse(JSON.stringify(topic)).error?.contract)
+  return codes.filter(Number.isInteger).map((code) => `Error(Contract, #${code})`)
+}
+
 async function simulate(tx) {
   const result = await server.simulateTransaction(tx)
-  if (rpc.Api.isSimulationError(result)) throw new Error(result.error)
+  if (rpc.Api.isSimulationError(result)) {
+    throw new Error(`${result.error} ${contractErrors(result.events).join(' ')}`)
+  }
   return result
 }
 
