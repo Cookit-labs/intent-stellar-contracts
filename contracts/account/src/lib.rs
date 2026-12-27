@@ -1,22 +1,27 @@
 #![no_std]
 //! The smart account behind every Intent user on Stellar.
 //!
-//! One main passkey controls the account. Up to three recovery passkeys can
-//! replace a lost main passkey after a delay, and can do nothing else. An agent
-//! may be given a session key with narrow, expiring terms. Everything that
-//! leaves counts against a daily limit per asset, whoever signs. Intent holds
-//! no key to it.
+//! Two keys control the account: a passkey the person's cloud account keeps, and
+//! a key that never leaves their phone. Once both are in place everything needs
+//! both. Until then the passkey is enough, because a phone lost before there is
+//! a recovery key would take the money with it.
 //!
-//! Signature checking and rule storage are OpenZeppelin's smart account. Each
-//! passkey gets its own context rule, and `__check_auth` ties each rule to a
-//! role before handing over. OpenZeppelin's own rule management functions are
-//! deliberately not exposed: they would let a rule exist that has no role.
+//! Up to three recovery keys can each help replace one of the two, together with
+//! the other one and after a delay, and can do nothing else. An agent may be
+//! given a session key with narrow, expiring terms. Everything that leaves
+//! counts against a daily limit per asset, whoever signs. Intent holds no key to
+//! it.
+//!
+//! Signature checking and rule storage are OpenZeppelin's smart account, which asks
+//! for every signer on a context rule. `__check_auth` ties each rule to what it
+//! may do before handing over. OpenZeppelin's own rule management functions are
+//! deliberately not exposed: they would let a rule exist that has no purpose.
 
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
     contract, contracterror, contractevent, contractimpl, contracttype,
     crypto::Hash,
-    panic_with_error, vec, Address, BytesN, Env, Map, String, Symbol, Vec,
+    panic_with_error, vec, Address, BytesN, Env, Map, String, Symbol, TryFromVal, Vec,
 };
 use stellar_accounts::smart_account::{
     self, AuthPayload, ContextRuleType, Signer, SmartAccountError, SMART_ACCOUNT_EXTEND_AMOUNT,
@@ -37,20 +42,20 @@ use sessions::SessionRef;
 #[cfg(test)]
 mod test;
 
-/// How long a recovery waits before it can finish, in seconds. The main
-/// passkey can cancel it at any point until it does.
+/// How long a recovery waits before it can finish, in seconds. The two main
+/// keys together can cancel it at any point until it does.
 pub const RECOVERY_DELAY: u64 = 48 * 60 * 60;
 
-pub const MAX_RECOVERY_SIGNERS: u32 = 3;
+pub const MAX_RECOVERY_KEYS: u32 = 3;
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum AccountError {
     InvalidKey = 1,
-    SignerExists = 2,
-    SignerNotFound = 3,
-    LastSigner = 4,
+    KeyExists = 2,
+    KeyNotFound = 3,
+    LastRecoveryKey = 4,
     TooManyRecovery = 5,
     RecoveryPending = 6,
     NoRecovery = 7,
@@ -71,66 +76,102 @@ pub enum AccountError {
     SessionDailyCap = 22,
     SessionPeriodCap = 23,
     SessionTotalCap = 24,
+    OneKeyOnly = 25,
+    TwoKeysAlready = 26,
 }
 
 #[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Role {
-    Main = 0,
-    Recovery = 1,
+pub enum MainKey {
+    /// The passkey, kept by the person's Apple or Google account.
+    Cloud = 0,
+    /// The key in the phone's secure chip.
+    Phone = 1,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignerInfo {
+pub enum RecoveryKey {
+    /// A passkey on another device, as an uncompressed P-256 public key.
+    Passkey(BytesN<65>),
+    /// An ed25519 key a specialist keeps, for someone who recovers by email.
+    Email(BytesN<32>),
+    /// Another Stellar account.
+    Wallet(Address),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryRules {
+    pub key: RecoveryKey,
+    /// The rule this key and the phone key sign under to replace the cloud key.
+    pub cloud_lost: u32,
+    /// The rule this key and the cloud key sign under to replace the phone key.
+    pub phone_lost: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keys {
     /// Uncompressed P-256 public key: `0x04 || X || Y`.
-    pub key: BytesN<65>,
-    pub role: Role,
-    /// The context rule a signature from this passkey must name.
+    pub cloud: BytesN<65>,
+    /// In the same form. None until the account has two keys.
+    pub phone: Option<BytesN<65>>,
+    /// The rule for everything except starting a recovery.
     pub rule_id: u32,
+    pub recovery: Vec<RecoveryRules>,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    pub new_main: BytesN<65>,
+    pub lost: MainKey,
+    pub new_key: BytesN<65>,
     /// Ledger timestamp from which the recovery can finish.
     pub ready_at: u64,
 }
 
 #[contractevent]
-pub struct PasskeyAdded {
-    pub key: BytesN<65>,
+pub struct TwoKeysOn {
+    pub phone: BytesN<65>,
 }
 
 #[contractevent]
-pub struct PasskeyRemoved {
-    pub key: BytesN<65>,
+pub struct RecoveryKeyAdded {
+    pub key: RecoveryKey,
+}
+
+#[contractevent]
+pub struct RecoveryKeyRemoved {
+    pub key: RecoveryKey,
+}
+
+#[contractevent]
+pub struct KeyReplaced {
+    pub which: MainKey,
+    pub old_key: BytesN<65>,
+    pub new_key: BytesN<65>,
 }
 
 #[contractevent]
 pub struct RecoveryStarted {
-    pub new_main: BytesN<65>,
+    pub lost: MainKey,
+    pub new_key: BytesN<65>,
     pub ready_at: u64,
 }
 
 #[contractevent]
 pub struct RecoveryCancelled {
-    pub new_main: BytesN<65>,
-}
-
-#[contractevent]
-pub struct RecoveryCompleted {
-    pub old_main: BytesN<65>,
-    pub new_main: BytesN<65>,
+    pub lost: MainKey,
+    pub new_key: BytesN<65>,
 }
 
 #[contracttype]
 enum DataKey {
-    Verifier,
-    /// The main passkey first, then the recovery passkeys.
-    Signers,
+    PasskeyVerifier,
+    PhoneVerifier,
+    Keys,
     Recovery,
 }
 
@@ -144,20 +185,24 @@ impl IntentAccount {
     pub fn __constructor(
         e: &Env,
         verifier: Address,
+        phone_verifier: Address,
         session_verifier: Address,
-        main: BytesN<65>,
+        cloud: BytesN<65>,
         limits: Vec<AssetLimit>,
     ) -> Result<(), AccountError> {
-        validate_key(&main)?;
-        e.storage().instance().set(&DataKey::Verifier, &verifier);
-        let rule_id = add_rule(e, &ContextRuleType::Default, "main", &main);
-        let main = SignerInfo {
-            key: main,
-            role: Role::Main,
-            rule_id,
-        };
-        set_signers(e, &vec![e, main]);
+        validate_key(&cloud)?;
+        let storage = e.storage().instance();
+        storage.set(&DataKey::PasskeyVerifier, &verifier);
+        storage.set(&DataKey::PhoneVerifier, &phone_verifier);
         sessions::init(e, &session_verifier);
+        let signer = main_signer(e, MainKey::Cloud, &cloud);
+        let keys = Keys {
+            cloud,
+            phone: None,
+            rule_id: add_rule(e, &ContextRuleType::Default, "main", vec![e, signer]),
+            recovery: Vec::new(e),
+        };
+        set_keys(e, &keys);
         for limit in limits.iter() {
             limits::init(e, limit)?;
         }
@@ -177,7 +222,7 @@ impl IntentAccount {
 
     /// Changes a limit. Lowering is immediate and raising waits
     /// `LIMIT_RAISE_DELAY`. Setting the current limit again cancels a raise.
-    /// Needs the main passkey.
+    /// Needs the main keys.
     pub fn set_limit(e: &Env, limit: AssetLimit) -> Result<(), AccountError> {
         e.current_contract_address().require_auth();
         limits::set(e, limit)
@@ -187,7 +232,7 @@ impl IntentAccount {
         sessions::list(e)
     }
 
-    /// Lets an agent's ed25519 key act within `terms`. Needs the main passkey.
+    /// Lets an agent's ed25519 key act within `terms`. Needs the main keys.
     pub fn grant_session(
         e: &Env,
         key: BytesN<32>,
@@ -197,60 +242,84 @@ impl IntentAccount {
         sessions::grant(e, key, terms)
     }
 
-    /// Ends a session. Needs the main passkey, unless it has already expired.
+    /// Ends a session. Needs the main keys, unless it has already expired.
     pub fn revoke_session(e: &Env, key: BytesN<32>) -> Result<(), AccountError> {
         sessions::revoke(e, key)
     }
 
-    /// The main passkey first, then the recovery passkeys.
-    pub fn list_signers(e: &Env) -> Vec<SignerInfo> {
-        signers(e)
+    pub fn keys(e: &Env) -> Keys {
+        keys(e)
     }
 
-    /// Adds a recovery passkey. Needs the main passkey.
-    pub fn add_signer(e: &Env, key: BytesN<65>) -> Result<(), AccountError> {
+    /// Adds the phone key and the first recovery key together. From here on
+    /// everything needs both main keys. Needs the passkey.
+    pub fn turn_on_two_keys(
+        e: &Env,
+        phone: BytesN<65>,
+        recovery: RecoveryKey,
+    ) -> Result<(), AccountError> {
         e.current_contract_address().require_auth();
-        validate_unused(e, &key)?;
-        let mut signers = signers(e);
-        if signers.len() > MAX_RECOVERY_SIGNERS {
-            return Err(AccountError::TooManyRecovery);
+        let mut keys = keys(e);
+        if keys.phone.is_some() {
+            return Err(AccountError::TwoKeysAlready);
         }
-        let own_calls = ContextRuleType::CallContract(e.current_contract_address());
-        let rule_id = add_rule(e, &own_calls, "recovery", &key);
-        signers.push_back(SignerInfo {
-            key: key.clone(),
-            role: Role::Recovery,
-            rule_id,
-        });
-        set_signers(e, &signers);
-        PasskeyAdded { key }.publish(e);
+        validate_unused(e, &keys, &phone)?;
+        smart_account::add_signer(e, keys.rule_id, &main_signer(e, MainKey::Phone, &phone));
+        keys.phone = Some(phone.clone());
+        add_recovery_key(e, &mut keys, recovery)?;
+        set_keys(e, &keys);
+        TwoKeysOn { phone }.publish(e);
         Ok(())
     }
 
-    /// Removes a recovery passkey, along with any recovery in progress, since
-    /// the removed passkey may be the one that started it. Needs the main
-    /// passkey, which can itself only be replaced through a recovery.
-    pub fn remove_signer(e: &Env, key: BytesN<65>) -> Result<(), AccountError> {
+    /// Needs the main keys, and only once there are two.
+    pub fn add_recovery(e: &Env, key: RecoveryKey) -> Result<(), AccountError> {
         e.current_contract_address().require_auth();
-        let mut signers = signers(e);
-        let index = signers
+        let mut keys = keys(e);
+        if keys.recovery.len() >= MAX_RECOVERY_KEYS {
+            return Err(AccountError::TooManyRecovery);
+        }
+        add_recovery_key(e, &mut keys, key)?;
+        set_keys(e, &keys);
+        Ok(())
+    }
+
+    /// Removes a recovery key, along with any recovery in progress, since that
+    /// key may be the one that started it. The last one stays: without it a
+    /// lost phone would take the money with it. Needs the main keys.
+    pub fn remove_recovery(e: &Env, key: RecoveryKey) -> Result<(), AccountError> {
+        e.current_contract_address().require_auth();
+        let mut keys = keys(e);
+        let index = keys
+            .recovery
             .iter()
-            .position(|s| s.key == key)
-            .ok_or(AccountError::SignerNotFound)? as u32;
-        let signer = signers.get_unchecked(index);
-        if signer.role == Role::Main {
-            return Err(AccountError::LastSigner);
+            .position(|r| r.key == key)
+            .ok_or(AccountError::KeyNotFound)? as u32;
+        if keys.recovery.len() == 1 {
+            return Err(AccountError::LastRecoveryKey);
         }
-        smart_account::remove_context_rule(e, signer.rule_id);
-        signers.remove(index);
-        set_signers(e, &signers);
-        PasskeyRemoved { key }.publish(e);
-        if let Some(recovery) = take_recovery(e) {
-            RecoveryCancelled {
-                new_main: recovery.new_main,
-            }
-            .publish(e);
+        let rules = keys.recovery.get_unchecked(index);
+        smart_account::remove_context_rule(e, rules.cloud_lost);
+        smart_account::remove_context_rule(e, rules.phone_lost);
+        keys.recovery.remove(index);
+        set_keys(e, &keys);
+        RecoveryKeyRemoved { key }.publish(e);
+        drop_recovery(e);
+        Ok(())
+    }
+
+    /// Moves the account to a new phone at once, while the old one still
+    /// works. Needs the main keys. The cloud key has no such shortcut: whoever
+    /// can unlock a stolen phone could use it to lock the owner out.
+    pub fn replace_phone(e: &Env, new_key: BytesN<65>) -> Result<(), AccountError> {
+        e.current_contract_address().require_auth();
+        let mut keys = keys(e);
+        if keys.phone.is_none() {
+            return Err(AccountError::OneKeyOnly);
         }
+        validate_unused(e, &keys, &new_key)?;
+        replace(e, &mut keys, MainKey::Phone, new_key)?;
+        drop_recovery(e);
         Ok(())
     }
 
@@ -258,60 +327,51 @@ impl IntentAccount {
         e.storage().instance().get(&DataKey::Recovery)
     }
 
-    /// Starts replacing the main passkey. Needs a recovery passkey.
-    pub fn start_recovery(e: &Env, new_main: BytesN<65>) -> Result<(), AccountError> {
+    /// Starts replacing the main key that was lost. Needs the other main key
+    /// and a recovery key.
+    pub fn start_recovery(e: &Env, lost: MainKey, new_key: BytesN<65>) -> Result<(), AccountError> {
         e.current_contract_address().require_auth();
         if Self::pending_recovery(e).is_some() {
             return Err(AccountError::RecoveryPending);
         }
-        validate_unused(e, &new_main)?;
+        validate_unused(e, &keys(e), &new_key)?;
         let ready_at = e.ledger().timestamp() + RECOVERY_DELAY;
         let recovery = Recovery {
-            new_main: new_main.clone(),
+            lost,
+            new_key: new_key.clone(),
             ready_at,
         };
         e.storage().instance().set(&DataKey::Recovery, &recovery);
-        RecoveryStarted { new_main, ready_at }.publish(e);
-        Ok(())
-    }
-
-    /// Stops a recovery. Needs the main passkey.
-    pub fn cancel_recovery(e: &Env) -> Result<(), AccountError> {
-        e.current_contract_address().require_auth();
-        let recovery = take_recovery(e).ok_or(AccountError::NoRecovery)?;
-        RecoveryCancelled {
-            new_main: recovery.new_main,
+        RecoveryStarted {
+            lost,
+            new_key,
+            ready_at,
         }
         .publish(e);
         Ok(())
     }
 
-    /// Swaps in the new main passkey once the delay has passed, and ends every
-    /// session the old one granted. Anyone may call this: the outcome was
-    /// fixed when the recovery started.
+    /// Stops a recovery. Needs the main keys.
+    pub fn cancel_recovery(e: &Env) -> Result<(), AccountError> {
+        e.current_contract_address().require_auth();
+        if !drop_recovery(e) {
+            return Err(AccountError::NoRecovery);
+        }
+        Ok(())
+    }
+
+    /// Swaps in the new key once the delay has passed, and ends every session
+    /// granted with the lost one. Anyone may call this: the outcome was fixed
+    /// when the recovery started.
     pub fn complete_recovery(e: &Env) -> Result<(), AccountError> {
         let recovery = Self::pending_recovery(e).ok_or(AccountError::NoRecovery)?;
         if e.ledger().timestamp() < recovery.ready_at {
             return Err(AccountError::RecoveryTooEarly);
         }
-        take_recovery(e);
-
-        let mut signers = signers(e);
-        let mut main = signers.get_unchecked(0);
-        let old_main = main.key.clone();
-        let old_id = smart_account::get_signer_id(e, &passkey(e, &old_main));
-        smart_account::add_signer(e, main.rule_id, &passkey(e, &recovery.new_main));
-        smart_account::remove_signer(e, main.rule_id, old_id);
-        main.key = recovery.new_main.clone();
-        signers.set(0, main);
-        set_signers(e, &signers);
+        e.storage().instance().remove(&DataKey::Recovery);
+        replace(e, &mut keys(e), recovery.lost, recovery.new_key)?;
         sessions::revoke_all(e);
         extend_ttl(e);
-        RecoveryCompleted {
-            old_main,
-            new_main: recovery.new_main,
-        }
-        .publish(e);
         Ok(())
     }
 }
@@ -345,13 +405,18 @@ impl CustomAccountInterface for IntentAccount {
     }
 }
 
-/// Whether each passkey named may authorise the call it is named for.
+/// Whether each rule named may authorise the call it is named for.
 fn are_allowed(e: &Env, rule_ids: &Vec<u32>, contexts: &Vec<Context>) -> bool {
-    let signers = signers(e);
+    let keys = keys(e);
     contexts.iter().zip(rule_ids.iter()).all(|(context, id)| {
-        match signers.iter().find(|s| s.rule_id == id) {
-            Some(signer) => (signer.role == Role::Recovery) == is_start_recovery(e, &context),
-            None => false,
+        let replaces = keys.recovery.iter().find_map(|rules| match id {
+            id if id == rules.cloud_lost => Some(MainKey::Cloud),
+            id if id == rules.phone_lost => Some(MainKey::Phone),
+            _ => None,
+        });
+        match recovery_call(e, &context) {
+            Some(lost) => lost.is_some() && lost == replaces,
+            None => id == keys.rule_id,
         }
     })
 }
@@ -368,14 +433,18 @@ fn spend(
     limits::spend(e, &outgoing)
 }
 
-/// The one call a recovery passkey may authorise, and only it may.
-fn is_start_recovery(e: &Env, context: &Context) -> bool {
+/// Whether this starts a recovery, and of which key. A recovery rule may
+/// authorise nothing else, and no other rule may authorise this.
+fn recovery_call(e: &Env, context: &Context) -> Option<Option<MainKey>> {
     match context {
-        Context::Contract(call) => {
-            call.contract == e.current_contract_address()
-                && call.fn_name == Symbol::new(e, "start_recovery")
+        Context::Contract(call)
+            if call.contract == e.current_contract_address()
+                && call.fn_name == Symbol::new(e, "start_recovery") =>
+        {
+            let lost = call.args.get(0);
+            Some(lost.and_then(|lost| MainKey::try_from_val(e, &lost).ok()))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -386,51 +455,127 @@ fn validate_key(key: &BytesN<65>) -> Result<(), AccountError> {
     Ok(())
 }
 
-fn validate_unused(e: &Env, key: &BytesN<65>) -> Result<(), AccountError> {
+fn validate_unused(e: &Env, keys: &Keys, key: &BytesN<65>) -> Result<(), AccountError> {
     validate_key(key)?;
-    let incoming = IntentAccount::pending_recovery(e).map(|r| r.new_main);
-    if incoming.as_ref() == Some(key) || signers(e).iter().any(|s| s.key == *key) {
-        return Err(AccountError::SignerExists);
+    let is_incoming = IntentAccount::pending_recovery(e).is_some_and(|r| r.new_key == *key);
+    let is_recovery = keys
+        .recovery
+        .iter()
+        .any(|r| r.key == RecoveryKey::Passkey(key.clone()));
+    if is_incoming || is_recovery || keys.cloud == *key || keys.phone.as_ref() == Some(key) {
+        return Err(AccountError::KeyExists);
     }
     Ok(())
 }
 
-fn passkey(e: &Env, key: &BytesN<65>) -> Signer {
-    let verifier = e
-        .storage()
-        .instance()
-        .get(&DataKey::Verifier)
-        .expect("set by the constructor");
-    Signer::External(verifier, key.clone().into())
+fn add_recovery_key(e: &Env, keys: &mut Keys, key: RecoveryKey) -> Result<(), AccountError> {
+    let phone = keys.phone.clone().ok_or(AccountError::OneKeyOnly)?;
+    if let RecoveryKey::Passkey(passkey) = &key {
+        validate_unused(e, keys, passkey)?;
+    }
+    if keys.recovery.iter().any(|r| r.key == key) {
+        return Err(AccountError::KeyExists);
+    }
+    let own_calls = ContextRuleType::CallContract(e.current_contract_address());
+    let with = |name, main| add_rule(e, &own_calls, name, vec![e, main, recovery_signer(e, &key)]);
+    keys.recovery.push_back(RecoveryRules {
+        key: key.clone(),
+        cloud_lost: with("cloud lost", main_signer(e, MainKey::Phone, &phone)),
+        phone_lost: with("phone lost", main_signer(e, MainKey::Cloud, &keys.cloud)),
+    });
+    RecoveryKeyAdded { key }.publish(e);
+    Ok(())
 }
 
-fn add_rule(e: &Env, scope: &ContextRuleType, name: &str, key: &BytesN<65>) -> u32 {
-    smart_account::add_context_rule(
-        e,
-        scope,
-        &String::from_str(e, name),
-        None,
-        &vec![e, passkey(e, key)],
-        &Map::new(e),
-    )
-    .id
+/// Puts a new main key wherever the old one signs.
+fn replace(
+    e: &Env,
+    keys: &mut Keys,
+    which: MainKey,
+    new_key: BytesN<65>,
+) -> Result<(), AccountError> {
+    let old_key = match which {
+        MainKey::Cloud => keys.cloud.clone(),
+        MainKey::Phone => keys.phone.clone().ok_or(AccountError::OneKeyOnly)?,
+    };
+    let (old, new) = (
+        main_signer(e, which, &old_key),
+        main_signer(e, which, &new_key),
+    );
+    let old_id = smart_account::get_signer_id(e, &old);
+    let swap = |rule_id| {
+        smart_account::add_signer(e, rule_id, &new);
+        smart_account::remove_signer(e, rule_id, old_id);
+    };
+    swap(keys.rule_id);
+    for rules in keys.recovery.iter() {
+        // A main key signs only the rules for losing the other one.
+        swap(match which {
+            MainKey::Cloud => rules.phone_lost,
+            MainKey::Phone => rules.cloud_lost,
+        });
+    }
+    match which {
+        MainKey::Cloud => keys.cloud = new_key.clone(),
+        MainKey::Phone => keys.phone = Some(new_key.clone()),
+    }
+    set_keys(e, keys);
+    KeyReplaced {
+        which,
+        old_key,
+        new_key,
+    }
+    .publish(e);
+    Ok(())
 }
 
-fn signers(e: &Env) -> Vec<SignerInfo> {
+fn main_signer(e: &Env, which: MainKey, key: &BytesN<65>) -> Signer {
+    let verifier = match which {
+        MainKey::Cloud => DataKey::PasskeyVerifier,
+        MainKey::Phone => DataKey::PhoneVerifier,
+    };
+    Signer::External(verifier_at(e, &verifier), key.clone().into())
+}
+
+fn recovery_signer(e: &Env, key: &RecoveryKey) -> Signer {
+    match key {
+        RecoveryKey::Passkey(key) => main_signer(e, MainKey::Cloud, key),
+        RecoveryKey::Email(key) => Signer::External(sessions::verifier(e), key.clone().into()),
+        RecoveryKey::Wallet(address) => Signer::Delegated(address.clone()),
+    }
+}
+
+fn verifier_at(e: &Env, key: &DataKey) -> Address {
     e.storage()
         .instance()
-        .get(&DataKey::Signers)
+        .get(key)
         .expect("set by the constructor")
 }
 
-fn set_signers(e: &Env, signers: &Vec<SignerInfo>) {
-    e.storage().instance().set(&DataKey::Signers, signers);
+fn add_rule(e: &Env, scope: &ContextRuleType, name: &str, signers: Vec<Signer>) -> u32 {
+    let name = String::from_str(e, name);
+    smart_account::add_context_rule(e, scope, &name, None, &signers, &Map::new(e)).id
 }
 
-fn take_recovery(e: &Env) -> Option<Recovery> {
-    let recovery = IntentAccount::pending_recovery(e);
+fn keys(e: &Env) -> Keys {
+    e.storage()
+        .instance()
+        .get(&DataKey::Keys)
+        .expect("set by the constructor")
+}
+
+fn set_keys(e: &Env, keys: &Keys) {
+    e.storage().instance().set(&DataKey::Keys, keys);
+}
+
+/// Forgets a recovery in progress. False if there was none.
+fn drop_recovery(e: &Env) -> bool {
+    let Some(Recovery { lost, new_key, .. }) = IntentAccount::pending_recovery(e) else {
+        return false;
+    };
     e.storage().instance().remove(&DataKey::Recovery);
-    recovery
+    RecoveryCancelled { lost, new_key }.publish(e);
+    true
 }
 
 fn extend_ttl(e: &Env) {

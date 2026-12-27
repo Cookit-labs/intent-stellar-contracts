@@ -42,13 +42,13 @@ const balance = async () =>
 await buyUsdc(payer, '5')
 const to = [address(payer.publicKey()), address(account), i128(20_000_000n)]
 console.log('sent it 2 USDC', (await call(payer, USDC_CONTRACT, 'transfer', to)).hash)
-await assert.rejects(read(payer, account, 'list_signers'))
+await assert.rejects(read(payer, account, 'keys'))
 assert.equal(await balance(), 20_000_000n)
 
 console.log('a stranger deployed it', (await call(stranger, factory.id, 'deploy', input)).hash)
-const signers = scValToNative(await read(payer, account, 'list_signers'))
-assert.equal(signers.length, 1)
-assert.deepEqual(Buffer.from(signers[0].key), passkey.publicKey)
+const keys = scValToNative(await read(payer, account, 'keys'))
+assert.deepEqual(Buffer.from(keys.cloud), passkey.publicKey)
+assert.equal(keys.phone ?? null, null)
 
 const again = await call(payer, factory.id, 'deploy', input)
 assert.equal(Address.fromScVal(again.value).toString(), account)
@@ -57,8 +57,7 @@ console.log('deploying again returned the same account', again.hash)
 const paid = await callAsAccount({
   payer,
   account,
-  verifier: verifier.id,
-  key: passkey,
+  signers: [{ verifier: verifier.id, key: passkey }],
   ruleId: 0,
   contract: USDC_CONTRACT,
   fn: 'transfer',

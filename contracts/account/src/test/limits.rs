@@ -270,16 +270,13 @@ fn a_nonsense_limit_is_refused() {
 #[test]
 fn only_the_main_passkey_changes_a_limit() {
     let s = Setup::new();
-    let recovery = Passkey::new(2);
-    s.add_recovery(&recovery);
     let limit = AssetLimit {
         asset: s.token.clone(),
         daily: 1,
         per_payment: 1,
     };
-    for by in [&recovery, &Passkey::new(9)] {
-        s.sign(by, "set_limit", (limit.clone(),).into_val(&s.e));
-        assert!(s.client().try_set_limit(&limit).is_err());
-    }
+    let args = (limit.clone(),).into_val(&s.e);
+    s.sign(&Passkey::new(9), "set_limit", args);
+    assert!(s.client().try_set_limit(&limit).is_err());
     assert_eq!(s.limit().daily, DAILY);
 }

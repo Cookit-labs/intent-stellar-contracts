@@ -16,6 +16,7 @@ stellar-accounts = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 ed25519-dalek = { workspace = true }
+intent-phone-verifier = { path = "../phone-verifier" }
 intent-session-verifier = { path = "../session-verifier" }
 intent-webauthn-verifier = { path = "../webauthn-verifier" }
 p256 = { workspace = true }

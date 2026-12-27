@@ -117,6 +117,13 @@ pub fn init(e: &Env, verifier: &Address) {
         .set(&SessionKey::SessionVerifier, verifier);
 }
 
+pub fn verifier(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&SessionKey::SessionVerifier)
+        .expect("set by the constructor")
+}
+
 pub fn list(e: &Env) -> Vec<Session> {
     let sessions = refs(e).iter().map(|SessionRef { key, rule_id }| {
         let stored = load(e, rule_id);
@@ -146,17 +153,12 @@ pub fn grant(e: &Env, key: BytesN<32>, terms: SessionTerms) -> Result<(), Accoun
     if refs.len() >= MAX_SESSIONS {
         return Err(AccountError::TooManySessions);
     }
-    let verifier = e
-        .storage()
-        .instance()
-        .get(&SessionKey::SessionVerifier)
-        .expect("set by the constructor");
     let rule_id = smart_account::add_context_rule(
         e,
         &ContextRuleType::Default,
         &String::from_str(e, "session"),
         None,
-        &vec![e, Signer::External(verifier, key.clone().into())],
+        &vec![e, Signer::External(verifier(e), key.clone().into())],
         &Map::new(e),
     )
     .id;
@@ -177,7 +179,7 @@ pub fn grant(e: &Env, key: BytesN<32>, terms: SessionTerms) -> Result<(), Accoun
     Ok(())
 }
 
-/// Ends a session. Until it expires, that needs the main passkey.
+/// Ends a session. Until it expires, that needs the main keys.
 pub fn revoke(e: &Env, key: BytesN<32>) -> Result<(), AccountError> {
     let mut refs = refs(e);
     let index = refs

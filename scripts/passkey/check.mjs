@@ -1,11 +1,12 @@
-// Opens an account with a real passkey on testnet, sends USDC from it, and
-// starts a recovery. Finish the recovery 48 hours later with
-// `npm run finish-recovery`.
+// Opens an account with a real passkey on testnet, adds a phone key and an email
+// recovery key, sends USDC with both main keys, and starts a recovery for a lost
+// phone. Finish the recovery 48 hours later with `npm run finish-recovery`.
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { Address, Operation, scValToNative, xdr } from '@stellar/stellar-sdk'
 import {
+  PHONE,
   STATE,
   USDC_CONTRACT,
   address,
@@ -13,22 +14,24 @@ import {
   bytes,
   callAsAccount,
   deployment,
+  ed25519Key,
   i128,
   limit,
   read,
+  recoveryKey,
   sponsor,
   submit,
 } from './chain.mjs'
-import { openAuthenticator } from './passkey.mjs'
+import { openAuthenticator, phoneKey } from './passkey.mjs'
 
-const { verifier, sessionVerifier, account: code } = deployment()
+const { verifier, phoneVerifier, sessionVerifier, account: code } = deployment()
 const payer = await sponsor()
-const phone = await openAuthenticator()
-const [main, recovery, newMain] = [
-  await phone.create('main'),
-  await phone.create('recovery'),
-  await phone.create('new main'),
-]
+const browser = await openAuthenticator()
+const passkey = await browser.create('main')
+const [phone, newPhone] = [phoneKey(), phoneKey()]
+const cloud = { verifier: verifier.id, key: passkey }
+const onPhone = { verifier: phoneVerifier.id, key: phone }
+const email = { verifier: sessionVerifier.id, key: ed25519Key() }
 
 const created = await submit(
   payer,
@@ -38,8 +41,9 @@ const created = await submit(
     salt: randomBytes(32),
     constructorArgs: [
       address(verifier.id),
+      address(phoneVerifier.id),
       address(sessionVerifier.id),
-      bytes(main.publicKey),
+      bytes(passkey.publicKey),
       xdr.ScVal.scvVec([limit({ asset: USDC_CONTRACT, daily: 100_000_000n })]),
     ],
   })
@@ -49,8 +53,8 @@ console.log('account', account)
 
 const balance = async () =>
   scValToNative(await read(payer, USDC_CONTRACT, 'balance', address(account)))
-const as = (key, ruleId, contract, fn, args) =>
-  callAsAccount({ payer, account, verifier: verifier.id, key, ruleId, contract, fn, args })
+const as = (signers, ruleId, contract, fn, args) =>
+  callAsAccount({ payer, account, signers, ruleId, contract, fn, args })
 const transfer = [address(account), address(payer.publicKey()), i128(10_000_000n)]
 
 await buyUsdc(payer, '5')
@@ -64,22 +68,36 @@ await submit(
 )
 assert.equal(await balance(), 20_000_000n)
 
-const paid = await as(main, 0, USDC_CONTRACT, 'transfer', transfer)
+const turnedOn = await as([cloud], 0, account, 'turn_on_two_keys', [
+  bytes(phone.publicKey),
+  recoveryKey('Email', bytes(email.key.publicKey)),
+])
+console.log('turned on two keys, with recovery by email', turnedOn.hash)
+const { rule_id: ruleId, recovery } = scValToNative(await read(payer, account, 'keys'))
+const phoneLost = recovery[0].phone_lost
+
+const refused = {
+  'the passkey alone': [[cloud], ruleId],
+  'the phone alone': [[onPhone], ruleId],
+  'the email key alone': [[email], ruleId],
+  'the passkey with the email key': [[cloud, email], ruleId],
+  'the passkey with the email key, as a recovery': [[cloud, email], phoneLost],
+}
+for (const [who, [signers, rule]] of Object.entries(refused)) {
+  await assert.rejects(as(signers, rule, USDC_CONTRACT, 'transfer', transfer), /Error\(Auth/)
+  console.log(`${who}: refused a transfer`)
+}
+assert.equal(await balance(), 20_000_000n)
+
+const paid = await as([cloud, onPhone], ruleId, USDC_CONTRACT, 'transfer', transfer)
 assert.equal(await balance(), 10_000_000n)
-console.log('sent 1 USDC with the main passkey', paid.hash)
+console.log('the passkey and the phone sent 1 USDC', paid.hash)
 
-const added = await as(main, 0, account, 'add_signer', [bytes(recovery.publicKey)])
-console.log('added a recovery passkey', added.hash)
-const signers = scValToNative(await read(payer, account, 'list_signers'))
-const ruleId = signers[1].rule_id
-
-await assert.rejects(as(recovery, ruleId, USDC_CONTRACT, 'transfer', transfer), /Error\(Auth/)
-await assert.rejects(as(recovery, 0, USDC_CONTRACT, 'transfer', transfer), /Error\(Auth/)
-assert.equal(await balance(), 10_000_000n)
-console.log('the recovery passkey was refused a transfer')
-
-const started = await as(recovery, ruleId, account, 'start_recovery', [bytes(newMain.publicKey)])
-console.log('started a recovery', started.hash)
+const replacement = [PHONE, bytes(newPhone.publicKey)]
+await assert.rejects(as([email], phoneLost, account, 'start_recovery', replacement), /Error\(Auth/)
+console.log('the email key alone: refused a recovery')
+const started = await as([cloud, email], phoneLost, account, 'start_recovery', replacement)
+console.log('the passkey and the email key started a recovery', started.hash)
 await assert.rejects(read(payer, account, 'complete_recovery'), /Error\(Contract, #8\)/)
 console.log('finishing it early was refused')
 
@@ -88,10 +106,16 @@ const readyAt = new Date(Number(pending.ready_at) * 1000).toISOString()
 writeFileSync(
   STATE,
   JSON.stringify(
-    { account, readyAt, main: await phone.export(main), newMain: await phone.export(newMain) },
+    {
+      account,
+      readyAt,
+      cloud: await browser.export(passkey),
+      lostPhone: phone.export(),
+      newPhone: newPhone.export(),
+    },
     null,
     2
   )
 )
 console.log('run `npm run finish-recovery` after', readyAt)
-await phone.close()
+await browser.close()

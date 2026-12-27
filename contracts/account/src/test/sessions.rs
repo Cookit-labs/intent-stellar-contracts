@@ -20,18 +20,18 @@ impl Exchange {
     }
 }
 
-struct Agent(SessionSigningKey);
+pub struct Agent(SessionSigningKey);
 
 impl Agent {
-    fn new(seed: u8) -> Self {
+    pub fn new(seed: u8) -> Self {
         Self(SessionSigningKey::from_bytes(&[seed; 32]))
     }
 
-    fn public(&self, e: &Env) -> BytesN<32> {
+    pub fn public(&self, e: &Env) -> BytesN<32> {
         BytesN::from_array(e, &self.0.verifying_key().to_bytes())
     }
 
-    fn prove(&self, s: &Setup, digest: [u8; 32]) -> (Signer, Bytes) {
+    pub fn prove(&self, s: &Setup, digest: [u8; 32]) -> (Signer, Bytes) {
         let signer = Signer::External(s.session_verifier.clone(), self.public(&s.e).into());
         let signature = self.0.sign(&digest).to_bytes();
         (signer, Bytes::from_array(&s.e, &signature))
@@ -46,7 +46,7 @@ struct Swap {
 
 impl Setup {
     /// Pays `to` up to 50 at a time, 80 a day.
-    fn payment_terms(&self, to: &Address) -> SessionTerms {
+    pub fn payment_terms(&self, to: &Address) -> SessionTerms {
         SessionTerms {
             asset: self.token.clone(),
             scope: vec![
@@ -93,7 +93,7 @@ impl Setup {
         }
     }
 
-    fn grant(&self, agent: &Agent, terms: &SessionTerms) {
+    pub fn grant(&self, agent: &Agent, terms: &SessionTerms) {
         assert_eq!(self.try_grant(agent, terms), None);
     }
 
@@ -587,8 +587,11 @@ fn an_agent_cannot_change_the_account() {
     };
     let other = Agent::new(2).public(&s.e);
     let calls: [(&str, Vec<Val>); 6] = [
-        ("add_signer", (key.clone(),).into_val(&s.e)),
-        ("start_recovery", (key,).into_val(&s.e)),
+        (
+            "add_recovery",
+            (RecoveryKey::Passkey(key.clone()),).into_val(&s.e),
+        ),
+        ("start_recovery", (MainKey::Cloud, key).into_val(&s.e)),
         ("cancel_recovery", Vec::new(&s.e)),
         ("set_limit", (limit,).into_val(&s.e)),
         (
@@ -600,7 +603,7 @@ fn an_agent_cannot_change_the_account() {
     for (function, args) in calls {
         assert!(!s.agent_calls(&agent, rule_id, &s.account, function, args));
     }
-    assert_eq!(s.client().list_signers().len(), 1);
+    assert_eq!(s.client().keys().recovery.len(), 0);
     assert_eq!(s.client().list_sessions().len(), 1);
 }
 
@@ -660,9 +663,9 @@ fn a_recovery_ends_every_session() {
     let Paying { s, agent, payee } = paying();
     s.grant(&Agent::new(2), &s.payment_terms(&payee));
     let rule_id = s.session(&agent).rule_id;
-    let recovery = Passkey::new(2);
-    s.add_recovery(&recovery);
-    s.start_recovery(&recovery, &Passkey::new(3));
+    let recovery = Agent::new(3);
+    let phone = s.turn_on_two_keys(&recovery);
+    s.lose_cloud(&phone, &recovery, &Passkey::new(3));
     s.wait(RECOVERY_DELAY);
     s.client().complete_recovery();
     assert_eq!(s.client().list_sessions().len(), 0);
@@ -671,19 +674,6 @@ fn a_recovery_ends_every_session() {
 }
 
 // Granting
-
-#[test]
-fn only_the_main_passkey_grants_a_session() {
-    let s = Setup::new();
-    let recovery = Passkey::new(2);
-    s.add_recovery(&recovery);
-    let terms = s.payment_terms(&Address::generate(&s.e));
-    let key = Agent::new(1).public(&s.e);
-    let args: Vec<Val> = (key.clone(), terms.clone()).into_val(&s.e);
-    s.sign(&recovery, "grant_session", args);
-    assert!(s.client().try_grant_session(&key, &terms).is_err());
-    assert_eq!(s.client().list_sessions().len(), 0);
-}
 
 #[test]
 fn a_key_has_one_session() {
@@ -731,7 +721,7 @@ fn unsafe_or_nonsense_terms_are_refused() {
         // The account itself.
         scoped(Scope {
             contract: s.account.clone(),
-            function: Symbol::new(&s.e, "add_signer"),
+            function: Symbol::new(&s.e, "add_recovery"),
             ..scope.clone()
         }),
         SessionTerms {

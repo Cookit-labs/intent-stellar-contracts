@@ -35,7 +35,7 @@ if (!folder || !/^([0-9a-f]{40}|--dry-run)$/.test(commit ?? '')) {
   throw new Error('usage: npm run deploy -- <folder> <full commit hash | --dry-run>')
 }
 const code = Object.fromEntries(
-  ['account', 'webauthn_verifier', 'session_verifier', 'factory'].map((name) => {
+  ['account', 'webauthn_verifier', 'phone_verifier', 'session_verifier', 'factory'].map((name) => {
     const wasm = readFileSync(join(folder, `intent_${name}.wasm`))
     return [name, { wasm, hash: sha256(wasm) }]
   })
@@ -69,10 +69,12 @@ const keep = async (deployed, contract) =>
   deployed?.wasmHash === contract.hash.toString('hex') ? deployed : create(contract, [])
 const current = deployment()
 const verifier = await keep(current.verifier, code.webauthn_verifier)
+const phoneVerifier = await keep(current.phoneVerifier, code.phone_verifier)
 const sessionVerifier = await keep(current.sessionVerifier, code.session_verifier)
 const factory = await create(code.factory, [
   bytes(code.account.hash),
   address(verifier.id),
+  address(phoneVerifier.id),
   address(sessionVerifier.id),
   xdr.ScVal.scvVec(LIMITS.map(limit)),
 ])
@@ -83,6 +85,7 @@ const record = {
   deployedAt: new Date().toISOString(),
   factory,
   verifier,
+  phoneVerifier,
   sessionVerifier,
   account: { wasmHash: code.account.hash.toString('hex') },
 }

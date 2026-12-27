@@ -1,3 +1,4 @@
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as ecdsa } from 'node:crypto'
 import { chromium } from 'playwright'
 import { bytes, struct } from './chain.mjs'
 
@@ -95,6 +96,18 @@ async function sign(page, id, challenge) {
     authenticator_data: bytes(Buffer.from(result.authenticatorData)),
     client_data: bytes(Buffer.from(result.clientData)),
   }).toXdr()
+}
+
+/** Stands in for the key in a phone's secure chip, which hashes what it signs. */
+export function phoneKey(pem) {
+  const key = pem
+    ? createPrivateKey(pem)
+    : generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+  return {
+    publicKey: createPublicKey(key).export({ type: 'spki', format: 'der' }).subarray(-65),
+    prove: async (digest) => derToCompact(ecdsa('sha256', digest, key)),
+    export: () => key.export({ type: 'pkcs8', format: 'pem' }),
+  }
 }
 
 /** Passkeys return DER with any S. Stellar takes 64-byte `r || s` with a low S. */

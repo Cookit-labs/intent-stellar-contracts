@@ -29,29 +29,44 @@ layer is what differs; the auction, scoring, and reputation are shared.
 
 ## Smart account
 
-`contracts/account` is one user's account. `contracts/webauthn-verifier` checks
-passkey signatures for all of them, and `contracts/session-verifier` checks agent
-signatures. Signature checking and rule storage come
+`contracts/account` is one user's account. Three contracts check signatures for all
+of them: `contracts/webauthn-verifier` for passkeys, `contracts/phone-verifier` for
+the key in a phone's secure chip, and `contracts/session-verifier` for the ed25519
+keys that agents and email recovery use. Signature checking and rule storage come
 from OpenZeppelin's `stellar-accounts`, pinned to 0.8.0.
 
 | Key | How many | Can do |
 |-----|----------|--------|
-| Main passkey | exactly 1 | Spend within the limits, change them, grant and revoke agent sessions, add and remove recovery passkeys, cancel a recovery |
-| Recovery passkey | 0 to 3 | Start a recovery, and nothing else |
+| Cloud key and phone key | 1 of each, always together | Spend within the limits, change them, grant and revoke agent sessions, add and remove recovery keys, move to a new phone, cancel a recovery |
+| Recovery key | 1 to 3 | Start a recovery, together with the main key that wasn't lost |
 | Agent session | 0 to 10 | Make the calls it was granted, within its caps and the account's limits, until it expires |
 
 Intent holds no key to any account.
 
-**Recovery.** A recovery passkey calls `start_recovery` with the new main
-passkey. After 48 hours anyone can call `complete_recovery`, which swaps the old
-main passkey for the new one in a single step. Until then the main passkey keeps
-working and can call `cancel_recovery`. Removing a recovery passkey also cancels
-a pending recovery, since that passkey may have started it.
+**Two main keys.** The cloud key is a passkey, which the user's Apple or Google
+account keeps. The phone key is made in the phone's secure chip and never leaves
+it. An account opens with the cloud key alone, which can do everything on its own
+until `turn_on_two_keys` adds the phone key and the first recovery key in one step.
+From then on neither main key can do anything alone, and there is no way back to
+one key. The app should ask for this before an account holds real money.
+
+**Recovery.** A recovery key is a passkey on another device, an ed25519 key held by
+an email recovery service, or another Stellar account. It calls `start_recovery`
+together with the main key that is left, naming the lost one and its replacement.
+After 48 hours anyone can call `complete_recovery`, which swaps the lost key for the
+new one in a single step. Until then the old keys keep working, and the two together
+can call `cancel_recovery`. Removing a recovery key also cancels a pending recovery,
+since that key may have started it. The last recovery key can't be removed.
+
+**A new phone while the old one still works.** `replace_phone` swaps the phone key at
+once, with both main keys, and cancels any recovery. The cloud key can only be
+replaced by a recovery, so that a thief who can unlock a stolen phone can't lock the
+owner out at once.
 
 A finished recovery also ends every agent session. Spending limits stay as they are.
 
 **Spending limits.** Each asset has a daily limit and a cap per payment, which
-hold for the main passkey and agents alike. An asset without a limit can't be
+hold for the main keys and agents alike. An asset without a limit can't be
 spent.
 
 - The day is a rolling 24 hours, counted in hourly steps. Spending stops counting
@@ -68,10 +83,10 @@ spent.
   user sets it, and there is no price feed on-chain.
 
 **Agent sessions.** `grant_session` lets an ed25519 key held by an agent act
-without the passkey, within these terms:
+without the main keys, within these terms:
 
 - **Which calls:** up to 8 pairs of contract and function, never the account
-  itself. So a session can't add passkeys, change limits, start a recovery or
+  itself. So a session can't change keys, change limits, start a recovery or
   grant sessions.
 - **Which arguments:** `pins` fixes arguments by position. Any argument that isn't
   pinned must be a number, a boolean or the account's own address. A session that
@@ -81,23 +96,25 @@ without the passkey, within these terms:
   counted in steps of 1/24 of its length.
 - **Until when:** at most 180 days.
 
-`revoke_session` works at once and needs the main passkey, except that anyone can
+`revoke_session` works at once and needs the main keys, except that anyone can
 clear an expired session. `list_sessions` returns the `rule_id` a session's
 signature must name, once for each call it approves.
 
 **What limits and sessions don't cover:**
 
 - Value that leaves without the account's own `transfer`, `approve` or `burn`. For
-  example, the main passkey can tell a lending pool to pay a withdrawal to someone
+  example, the main keys can tell a lending pool to pay a withdrawal to someone
   else, and that isn't counted.
 - The price of an agent's swap. The minimum it accepts is a number, so it isn't
   pinned, and a stolen session key could accept a bad price up to its caps.
 
 **What a key signs.** Not Soroban's payload directly. It signs
 `sha256(XDR({ account, context_rule_ids, signature_payload }))`, so a signature
-can't be moved to another account or another rule. `list_signers` returns the
-`rule_id` each passkey must name. `scripts/passkey/chain.mjs` is a working client.
-Signatures must be 64-byte `r || s` with a low S.
+can't be moved to another account or another rule. `keys` returns the rule ids: one
+for the main keys, and two for each recovery key, one for either main key being lost.
+Each key that signs a call signs the same bytes. The phone's chip hashes them again
+with SHA-256 before signing, and `phone-verifier` expects that. `scripts/passkey/chain.mjs` is a working client.
+P-256 signatures must be 64-byte `r || s` with a low S.
 
 **Holding USDC.** A contract account needs no trustline. The testnet check sends
 USDC straight to a new account.
@@ -115,7 +132,8 @@ deployment as part of their first transaction.
   for a user's first account. **This must never change**, because money may be
   waiting at an address nobody has deployed yet.
 - Anyone can deploy anyone's account. It makes no difference who does: its only
-  owner is the passkey the address was made from.
+  owner is the passkey the address was made from. The address stays the same when
+  keys change later.
 - **The factory has no admin and its account code is fixed.** The address doesn't
   depend on that code, so whoever could change it could take the money waiting at
   every address not yet deployed. New account code means a new factory, which
@@ -130,7 +148,7 @@ restored before its next use.
 ### On testnet
 
 [`deployments/testnet-account.json`](deployments/testnet-account.json) has the
-ids of the factory and the two verifiers, the four wasm hashes and the commit they
+ids of the factory and the three verifiers, the five wasm hashes and the commit they
 were built from. The hashes
 are for a **Linux x86-64** build: Rust's output depends on the machine it is
 compiled on, and the same source gives the account a different hash on Windows.
@@ -141,8 +159,9 @@ To reproduce them, check out that commit on Linux and run
 To redeploy, download the `wasm` artifact from a CI run and pass its folder and
 commit: `npm run deploy -- <folder> <commit>`.
 
-The live check creates passkeys with Chrome's virtual authenticator, sends USDC
-and starts a recovery. It needs Google Chrome:
+The live check creates a passkey with Chrome's virtual authenticator, turns on two
+keys, sends USDC with both and starts a recovery. The phone key and the email
+recovery key are made in software. It needs Google Chrome:
 
 ```bash
 cd scripts/passkey
@@ -157,28 +176,31 @@ npm run finish-recovery   # 48 hours later
 
 | Attacker has | Can | Can't |
 |--------------|-----|-------|
-| The phone, locked | Nothing | Sign without a face, fingerprint or device PIN. The contract refuses a passkey used without one |
-| The phone, and can unlock it | Spend up to the daily limit each day, and raise it after 24 hours. Cancel the owner's recovery, or add a recovery passkey of their own and take the account over after 48 hours | Take the account over any sooner |
-| A recovery passkey | Start a recovery | Spend, or finish while the owner still has the main passkey and cancels within 48 hours |
-| A recovery passkey, and the owner has lost the main one | Take the account after 48 hours | Do it sooner |
+| The phone, locked | Nothing | Sign without a face, fingerprint or device PIN. The contract refuses a passkey used without one. The phone's chip enforces it for the phone key |
+| The phone, and can unlock it | Use both main keys, if the passkey is on the phone: spend up to the daily limit each day, raise it after 24 hours, and cancel the owner's recovery. Move the phone key to a phone of their own at once. Add a recovery key of their own and take the whole account over after 48 hours | Replace the cloud key any sooner |
+| The user's Apple or Google account | Nothing alone | Spend, or start a recovery without a recovery key too |
+| A recovery key | Nothing alone | Spend, or start a recovery without a main key too |
+| One main key and a recovery key | Start a recovery, and hold both main keys after 48 hours | Spend before that, or finish if the owner cancels with both main keys |
 | An agent's session key | Make that session's calls within its caps until it expires or is revoked | Pay anyone it wasn't granted, pass the account's limits, or change the account |
-| Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, add a passkey or finish a recovery early. If it holds a session key, it can do what that session allows and nothing more |
-| Nothing but the account's address or public key | Deploy the account early, which gives it to its owner. Finish a recovery whose 48 hours have passed, which only installs the passkey already chosen | Anything else |
+| Intent's backend | Refuse service, or build a misleading transaction and ask the user to sign it | Move funds, change a key or finish a recovery early. If it holds a session key, it can do what that session allows and nothing more |
+| Nothing but the account's address or public key | Deploy the account early, which gives it to its owner. Finish a recovery whose 48 hours have passed, which only installs the key already chosen | Anything else |
 
-**After a recovery, review the recovery passkeys.** They all survive it, so one
+**After a recovery, review the recovery keys.** They all survive it, so one
 added by a thief could start another recovery.
 
 **Check a public key before registering it.** The contract checks its length and
 prefix, not that the point is on the P-256 curve. A malformed recovery passkey
-never works, and a malformed new main passkey locks spending until another
-recovery. Clients must validate the key first.
+never works, and a malformed main key locks spending until a recovery replaces it. Clients must validate the key first.
 
 Two more things the contract does not check, following OpenZeppelin: the website or
 app that asked for the signature (origin and RP ID), and the passkey's signature
 counter. The phone enforces the first. Soroban's nonces prevent replay without
 the second.
 
-If the main passkey and every recovery passkey are lost, the funds are lost.
+That table is for an account with two keys. Before `turn_on_two_keys`, whoever can use
+the passkey has the whole account, and losing it loses the funds. After it, any two of
+the cloud key, the phone key and a recovery key are enough to keep the account, and
+with fewer the funds are lost.
 
 ## Deployed contracts
 
@@ -314,7 +336,8 @@ are the right set — these contracts are unaudited.
 contracts/account/            Smart account opened with a passkey
 contracts/factory/            Opens smart accounts at addresses known in advance
 contracts/webauthn-verifier/  Passkey signature checks, shared by all accounts
-contracts/session-verifier/   Agent signature checks, shared by all accounts
+contracts/phone-verifier/     Phone key signature checks, shared by all accounts
+contracts/session-verifier/   Agent and email recovery signature checks, shared by all accounts
 contracts/escrow/             Custody
 contracts/settlement/         Pays the winning agent and records the outcome
 contracts/registry/           Agents and their reputation
