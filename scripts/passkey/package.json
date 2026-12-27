@@ -5,6 +5,8 @@
   "scripts": {
     "deploy": "node deploy.mjs",
     "check": "node check.mjs",
+    "check-factory": "node check-factory.mjs",
+    "test": "node --test",
     "finish-recovery": "node finish-recovery.mjs"
   },
   "dependencies": {
