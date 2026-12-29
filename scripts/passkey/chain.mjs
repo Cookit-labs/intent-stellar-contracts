@@ -126,14 +126,14 @@ function countCalls(invocation) {
 }
 
 /**
- * Calls a contract with the smart account's approval, given by `key`: a passkey
- * or an agent's session key.
+ * Calls a contract with the smart account's approval, given by every one of
+ * `signers`: each a key and the verifier that checks it.
  *
- * The key does not sign Soroban's payload directly. It signs a digest over the
+ * A key does not sign Soroban's payload directly. It signs a digest over the
  * account, that payload and the context rules used, so a signature can't be
  * moved to another account or rule.
  */
-export async function callAsAccount({ payer, account, verifier, key, ruleId, contract, fn, args }) {
+export async function callAsAccount({ payer, account, signers, ruleId, contract, fn, args }) {
   const target = new Contract(contract)
   const recorded = await simulate(await build(payer, target.call(fn, ...args)))
 
@@ -146,16 +146,21 @@ export async function callAsAccount({ payer, account, verifier, key, ruleId, con
         signature_payload: bytes(payload),
       }).toXdr()
     )
-    const signer = xdr.ScVal.scvVec([
-      xdr.ScVal.scvSymbol('External'),
-      address(verifier),
-      bytes(key.publicKey),
-    ])
-    const proof = await key.prove(digest)
+    const proofs = []
+    for (const { verifier, key } of signers) {
+      const signer = xdr.ScVal.scvVec([
+        xdr.ScVal.scvSymbol('External'),
+        address(verifier),
+        bytes(key.publicKey),
+      ])
+      proofs.push(new xdr.ScMapEntry({ key: signer, val: bytes(await key.prove(digest)) }))
+    }
+    // The network only accepts a map whose keys are in order.
+    proofs.sort((a, b) => Buffer.compare(a.key.toXdr(), b.key.toXdr()))
     return {
       signatureScVal: struct({
         context_rule_ids: ruleIds,
-        signers: xdr.ScVal.scvMap([new xdr.ScMapEntry({ key: signer, val: bytes(proof) })]),
+        signers: xdr.ScVal.scvMap(proofs),
       }),
     }
   }
@@ -174,12 +179,16 @@ export async function read(payer, contract, fn, ...args) {
   return result.result.retval
 }
 
-/** An agent's session key. */
-export function sessionKey() {
+/** An ed25519 key, as an agent's session or recovery by email uses. */
+export function ed25519Key() {
   const key = Keypair.random()
   return { publicKey: key.rawPublicKey(), prove: async (digest) => key.sign(digest) }
 }
 
+/** One of the contract's recovery keys: `Passkey`, `Email` or `Wallet`. */
+export const recoveryKey = (kind, value) => xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(kind), value])
+export const CLOUD = xdr.ScVal.scvU32(0)
+export const PHONE = xdr.ScVal.scvU32(1)
 export const limit = ({ asset, daily, perPayment = daily }) =>
   struct({ asset: address(asset), daily: i128(daily), per_payment: i128(perPayment) })
 export const address = (value) => new Address(value).toScVal()

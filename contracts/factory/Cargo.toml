@@ -15,5 +15,6 @@ soroban-sdk = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 intent-account = { path = "../account" }
+intent-phone-verifier = { path = "../phone-verifier" }
 intent-session-verifier = { path = "../session-verifier" }
 intent-webauthn-verifier = { path = "../webauthn-verifier" }

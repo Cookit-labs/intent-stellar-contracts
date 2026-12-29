@@ -50,6 +50,8 @@ pub struct Config {
     pub account_wasm: BytesN<32>,
     /// The shared passkey verifier every account is bound to.
     pub verifier: Address,
+    /// The shared phone key verifier every account is bound to.
+    pub phone_verifier: Address,
     /// The shared agent session verifier every account is bound to.
     pub session_verifier: Address,
     /// What every account starts with. Its owner can change them later.
@@ -75,6 +77,7 @@ impl IntentFactory {
         e: &Env,
         account_wasm: BytesN<32>,
         verifier: Address,
+        phone_verifier: Address,
         session_verifier: Address,
         limits: Vec<AssetLimit>,
     ) -> Result<(), FactoryError> {
@@ -88,6 +91,7 @@ impl IntentFactory {
         let config = Config {
             account_wasm,
             verifier,
+            phone_verifier,
             session_verifier,
             limits,
         };
@@ -126,6 +130,7 @@ impl IntentFactory {
                 ContractExecutable::Wasm(config.account_wasm),
                 (
                     config.verifier,
+                    config.phone_verifier,
                     config.session_verifier,
                     key.clone(),
                     config.limits,

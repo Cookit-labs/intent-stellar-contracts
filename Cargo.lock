@@ -911,6 +911,7 @@ name = "intent-account"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "intent-phone-verifier",
  "intent-session-verifier",
  "intent-webauthn-verifier",
  "p256",
@@ -930,9 +931,18 @@ name = "intent-factory"
 version = "0.1.0"
 dependencies = [
  "intent-account",
+ "intent-phone-verifier",
  "intent-session-verifier",
  "intent-webauthn-verifier",
  "soroban-sdk",
+]
+
+[[package]]
+name = "intent-phone-verifier"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+ "stellar-accounts",
 ]
 
 [[package]]

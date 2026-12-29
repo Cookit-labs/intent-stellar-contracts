@@ -1,4 +1,4 @@
-//! What the account may spend, whoever signs: the main passkey or a session.
+//! What the account may spend, whoever signs: the main keys or a session.
 
 use soroban_sdk::{
     auth::Context, contractevent, contracttype, symbol_short, Address, Env, Map, TryFromVal, Vec,

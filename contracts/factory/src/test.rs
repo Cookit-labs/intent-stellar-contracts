@@ -1,6 +1,7 @@
 extern crate std;
 
-use intent_account::{IntentAccountClient, LimitInfo, Role};
+use intent_account::{IntentAccountClient, LimitInfo, RecoveryKey};
+use intent_phone_verifier::PhoneVerifier;
 use intent_session_verifier::SessionVerifier;
 use intent_webauthn_verifier::WebauthnVerifier;
 use soroban_sdk::{
@@ -30,6 +31,7 @@ fn account_wasm() -> Vec<u8> {
 struct Setup {
     e: Env,
     verifier: Address,
+    phone_verifier: Address,
     session_verifier: Address,
     limit: AssetLimit,
     account_wasm: BytesN<32>,
@@ -45,6 +47,7 @@ impl Setup {
 
     fn at(e: Env, factory: Address) -> Self {
         let verifier = e.register(WebauthnVerifier, ());
+        let phone_verifier = e.register(PhoneVerifier, ());
         let session_verifier = e.register(SessionVerifier, ());
         let limit = AssetLimit {
             asset: Address::generate(&e),
@@ -59,6 +62,7 @@ impl Setup {
             (
                 account_wasm.clone(),
                 verifier.clone(),
+                phone_verifier.clone(),
                 session_verifier.clone(),
                 vec![&e, limit.clone()],
             ),
@@ -66,6 +70,7 @@ impl Setup {
         Self {
             e,
             verifier,
+            phone_verifier,
             session_verifier,
             limit,
             account_wasm,
@@ -110,10 +115,10 @@ fn an_account_is_deployed_at_its_predicted_address() {
 fn a_deployed_account_belongs_only_to_its_passkey() {
     let s = Setup::new();
     let account = s.client().deploy(&s.key(1), &s.salt(0));
-    let signers = IntentAccountClient::new(&s.e, &account).list_signers();
-    assert_eq!(signers.len(), 1);
-    assert_eq!(signers.get(0).unwrap().key, s.key(1));
-    assert_eq!(signers.get(0).unwrap().role, Role::Main);
+    let keys = IntentAccountClient::new(&s.e, &account).keys();
+    assert_eq!(keys.cloud, s.key(1));
+    assert_eq!(keys.phone, None);
+    assert_eq!(keys.recovery.len(), 0);
 }
 
 #[test]
@@ -144,6 +149,7 @@ fn a_factory_with_limits_its_accounts_would_refuse_is_never_created() {
         let args = (
             s.account_wasm.clone(),
             s.verifier.clone(),
+            s.phone_verifier.clone(),
             s.session_verifier.clone(),
             vec![&s.e, limit],
         );
@@ -166,9 +172,10 @@ fn someone_deploying_for_another_person_gives_them_their_own_account() {
     // The stranger's own passkey can't reach the owner's address.
     assert_ne!(s.client().deploy(&s.key(9), &s.salt(0)), expected);
 
-    let signers = IntentAccountClient::new(&s.e, &expected).list_signers();
-    assert_eq!(signers.len(), 1);
-    assert_eq!(signers.get(0).unwrap().key, owner);
+    let keys = IntentAccountClient::new(&s.e, &expected).keys();
+    assert_eq!(keys.cloud, owner);
+    assert_eq!(keys.phone, None);
+    assert!(keys.recovery.is_empty());
 }
 
 #[test]
@@ -177,11 +184,11 @@ fn deploying_again_returns_the_same_account_untouched() {
     let account = s.client().deploy(&s.key(1), &s.salt(0));
     let client = IntentAccountClient::new(&s.e, &account);
     s.e.mock_all_auths();
-    client.add_signer(&s.key(2));
+    client.turn_on_two_keys(&s.key(2), &RecoveryKey::Passkey(s.key(3)));
 
     assert_eq!(s.client().deploy(&s.key(1), &s.salt(0)), account);
     assert!(s.e.events().all().events().is_empty());
-    assert_eq!(client.list_signers().len(), 2);
+    assert_eq!(client.keys().phone, Some(s.key(2)));
 }
 
 #[test]

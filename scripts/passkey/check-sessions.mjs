@@ -10,10 +10,11 @@ import {
   bytes,
   callAsAccount,
   deployment,
+  ed25519Key,
   i128,
   limit,
   read,
-  sessionKey,
+  recoveryKey,
   sponsor,
   struct,
   submit,
@@ -49,7 +50,15 @@ await invoke(USDC_CONTRACT, 'transfer', [
 ])
 
 const byPasskey = (contract, fn, args) =>
-  callAsAccount({ payer, account, verifier: verifier.id, key: passkey, ruleId: 0, contract, fn, args })
+  callAsAccount({
+    payer,
+    account,
+    signers: [{ verifier: verifier.id, key: passkey }],
+    ruleId: 0,
+    contract,
+    fn,
+    args,
+  })
 const to = (recipient, amount) => [address(account), address(recipient), i128(amount)]
 const balance = async () =>
   scValToNative(await read(payer, USDC_CONTRACT, 'balance', address(account)))
@@ -62,7 +71,7 @@ await assert.rejects(
 )
 console.log('the passkey was refused one unit over it')
 
-const agent = sessionKey()
+const agent = ed25519Key()
 const payee = payer.publicKey()
 const terms = struct({
   asset: address(USDC_CONTRACT),
@@ -90,8 +99,7 @@ const byAgent = (contract, fn, args) =>
   callAsAccount({
     payer,
     account,
-    verifier: sessionVerifier.id,
-    key: agent,
+    signers: [{ verifier: sessionVerifier.id, key: agent }],
     ruleId: session.rule_id,
     contract,
     fn,
@@ -111,8 +119,9 @@ console.log('the agent paid 1 USDC, its whole cap', paid.hash)
 
 await assert.rejects(pay(payee, USDC), REFUSED.dailyCap)
 console.log('the agent was refused one unit over its daily cap')
-await assert.rejects(byAgent(account, 'add_signer', [bytes(another.publicKey)]), REFUSED.scope)
-console.log('the agent was refused adding a passkey')
+const takeover = [bytes(another.publicKey), recoveryKey('Email', bytes(agent.publicKey))]
+await assert.rejects(byAgent(account, 'turn_on_two_keys', takeover), REFUSED.scope)
+console.log('the agent was refused adding keys of its own')
 
 const revoked = await byPasskey(account, 'revoke_session', [bytes(agent.publicKey)])
 await assert.rejects(pay(payee, 1n), REFUSED.revoked)
